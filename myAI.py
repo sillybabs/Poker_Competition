@@ -285,7 +285,7 @@ def myAI(state: GameState) -> Action:
     # low risk mode 
     if len(state.community_cards) == 0 and (state.big_blind < chipTotal//6):
         if chenVal > 15:
-            limit = 0.5
+            return Action.call()
         elif chenVal > 7: 
             limit = 0.2
         else:
@@ -304,8 +304,8 @@ def myAI(state: GameState) -> Action:
         if state.my_player.chips_bet <= state.big_blind*1.5:
             return Action.call()
         else:
-            if chenVal > 14:
-                limit = 0.5
+            if chenVal > 15:
+                return Action.call()
             elif chenVal > 6: 
                 limit = 0.2
             else:
@@ -326,7 +326,7 @@ def myAI(state: GameState) -> Action:
                     return Action.call()
 
 
-    ############### post flop ###############
+    ############### post flop ###############   
 
     if len(state.community_cards) >= 3:
         #print(doubStr,state.my_player.chips_bet,chipTotal)
@@ -362,7 +362,9 @@ def myAI(state: GameState) -> Action:
                 return Action.call()
             else:
                 return Action.fold()
-            
+
+
+    ### notes: look at pot odds, and work out probabilities of a hand winning a given game, if 50% bet in already why fold?
     # if full:
     #     limit = 0.5
     #     print("full!!!!!!")
