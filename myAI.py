@@ -281,49 +281,43 @@ def myAI(state: GameState) -> Action:
 
     chipTotal = state.my_player.chips_in_stack  + state.my_player.chips_bet
     to_call = max(player.chips_bet for player in state.players) - state.my_player.chips_bet
+
     ############### pre flop ###############
-    # low risk mode 
-    if len(state.community_cards) == 0 and (state.big_blind < chipTotal//6):
-        if chenVal > 15:
-            return Action.call()
-        elif chenVal > 7: 
-            limit = 0.2
-        else:
-            if to_call > 2:
-                return Action.fold()
-            else:
-                return Action.call()
 
-        if state.my_player.chips_bet/chipTotal > limit:
-            return Action.fold()
-        else:
-            return Action.call()
+    if len(state.community_cards) == 0:
 
-    # high risk mode
-    elif len(state.community_cards) == 0 and (state.big_blind < chipTotal//6):
-        if state.my_player.chips_bet <= state.big_blind*1.5:
-            return Action.call()
-        else:
-            if chenVal > 15:
-                return Action.call()
-            elif chenVal > 6: 
-                limit = 0.2
-            else:
-                if to_call > random.randint(0,2):
-                    return Action.fold()
-                else:
-                    return Action.call()
+        biggest_bet = max(player.chips_bet for player in state.players)
+        to_call = biggest_bet - state.my_player.chips_bet
+        left_after_calling = state.my_player.chips_in_stack - to_call
+        #print(chenVal)
 
-            if state.my_player.chips_bet/chipTotal > limit:
-                if to_call > 2:
-                    return Action.fold()
-                else:
-                    return Action.call()
+        playerCount = 0
+        for player in state.players:
+            if player.chips_in_stack > 0:
+                playerCount +=1
             else:
-                if chenVal > 13:
-                    return Action.raise_by(max(int(state.my_player.chips_in_stack * 0.1), int(state.chips_in_pot * 0.1)))
-                else:
+                pass
+
+        
+            
+        if biggest_bet > state.my_player.chips_bet and chenVal > 4 and playerCount == 2:
+            #go all in if hand is good enough
+            if left_after_calling <= 0:
                     return Action.call()
+            return Action.raise_by(left_after_calling)
+        elif biggest_bet > 100 and chenVal > 10  and playerCount == 2:
+            if left_after_calling <= 0:
+                    return Action.call()
+            return Action.raise_by(left_after_calling)
+        
+        if biggest_bet > state.big_blind*2:
+            return Action.check() if to_call == 0 else Action.fold()
+
+        if left_after_calling <= 0:
+            return Action.call()  # We can only just call, or not even that, so this puts us all in
+ 
+        return Action.raise_by(min(state.min_raise, left_after_calling))
+
 
 
     ############### post flop ###############   
@@ -341,7 +335,7 @@ def myAI(state: GameState) -> Action:
         elif doubles and doubStr > 0.9: 
             limit = 0.1
         else:
-            if to_call > random.randint(0,2):
+            if to_call > 0:
                 return Action.fold()
             else:
                 return Action.call()
@@ -358,7 +352,7 @@ def myAI(state: GameState) -> Action:
                         return Action.fold()
                     else:
                         return Action.call()
-            if to_call > 2:
+            if to_call > 0:
                 return Action.call()
             else:
                 return Action.fold()
