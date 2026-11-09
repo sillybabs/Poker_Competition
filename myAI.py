@@ -401,6 +401,18 @@ def myAI(state: GameState) -> Action:
 
     chipTotal = state.my_player.chips_in_stack  + state.my_player.chips_bet
     to_call = max(player.chips_bet for player in state.players) - state.my_player.chips_bet
+    if state.my_player.chips_bet/chipTotal > 0.75:
+            me = state.my_player
+            to_call = max(player.chips_bet for player in state.players) - me.chips_bet
+            left_after_calling = me.chips_in_stack - to_call
+            can_be_called = any(player is not me and not player.has_folded and player.chips_in_stack > 0 for player in state.players)
+
+            if left_after_calling <= 0 or not can_be_called:
+                # A raise would only be a call, as calling takes everything we have, or nobody left has chips to call more
+                return Action.check() if to_call == 0 else Action.call()
+
+            return Action.raise_by(left_after_calling)  # Everything we have left after calling, which puts us all in
+
 
     try:
         oppFactor, oppCount = readOpponents(state, to_call)
