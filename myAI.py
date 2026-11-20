@@ -1,8 +1,10 @@
 import math
+import json
 import os
 import random
 import sys
 import time
+import traceback
 from collections import Counter
 from typing import Iterable
 
@@ -86,125 +88,149 @@ def _straight_high(values: Iterable[int]) -> int | None:
     return None
 
 
+_SUIT_INDEX = {suit: i for i, suit in enumerate(Suit)}
+_CARD_CODE = {card: _RANK_VALUE[card.rank] * 4 + _SUIT_INDEX[card.suit] for card in _FULL_DECK}  # rank value * 4 + suit
+_ALL_CODES = [_CARD_CODE[card] for card in _FULL_DECK]
+
+
+def _build_straight_table() -> list[int]:
+    """For every set of ranks (bit r = rank r, bit 1 = an ace playing low) the top card of the best straight, or 0."""
+    table = [0] * (1 << 15)
+    for mask in range(1 << 15):
+        for high in range(14, 4, -1):
+            need = 31 << (high - 4)
+            if mask & need == need:
+                table[mask] = high
+                break
+    return table
+
+
+_STRAIGHT_TOP = _build_straight_table()
+_DESC: dict[int, tuple] = {}
+
+
+def _desc(mask: int) -> tuple:
+    """The ranks in a rank bitmask, highest first (cached)."""
+    ranks = _DESC.get(mask)
+    if ranks is None:
+        ranks = tuple(r for r in range(14, 1, -1) if (mask >> r) & 1)
+        _DESC[mask] = ranks
+    return ranks
+
+
+def _eval_codes(codes) -> tuple:
+    """evaluate_hand on integer card codes (rank value * 4 + suit): same scores, several times faster."""
+    counts = [0] * 15
+    suit_count = [0, 0, 0, 0]
+    suit_mask = [0, 0, 0, 0]
+    mask = 0
+    for code in codes:
+        rank = code >> 2
+        suit = code & 3
+        counts[rank] += 1
+        suit_count[suit] += 1
+        suit_mask[suit] |= 1 << rank
+        mask |= 1 << rank
+
+    flush = 0
+    for suit in range(4):
+        if suit_count[suit] >= 5:
+            flush = suit_mask[suit]
+            break
+    if flush:
+        top = _STRAIGHT_TOP[flush | (((flush >> 14) & 1) << 1)]
+        if top:
+            return (8, top)
+
+    quad = 0
+    trips = []
+    pairs = []
+    for rank in range(14, 1, -1):
+        n = counts[rank]
+        if n == 4:
+            quad = rank
+        elif n == 3:
+            trips.append(rank)
+        elif n == 2:
+            pairs.append(rank)
+
+    if quad:
+        return (7, quad, next(r for r in _desc(mask) if r != quad))
+    if trips and (len(trips) > 1 or pairs):
+        return (6, trips[0], trips[1] if len(trips) > 1 else pairs[0])
+    if flush:
+        return (5, *_desc(flush)[:5])
+    top = _STRAIGHT_TOP[mask | (((mask >> 14) & 1) << 1)]
+    if top:
+        return (4, top)
+    if trips:
+        t = trips[0]
+        return (3, t, *[r for r in _desc(mask) if r != t][:2])
+    if len(pairs) >= 2:
+        p1, p2 = pairs[0], pairs[1]
+        return (2, p1, p2, next(r for r in _desc(mask) if r != p1 and r != p2))
+    if pairs:
+        p = pairs[0]
+        return (1, p, *[r for r in _desc(mask) if r != p][:3])
+    return (0, *_desc(mask)[:5])
+
+
 def evaluate_hand(cards: Iterable[Card]) -> tuple:
     """Scores the best 5-card hand in 5 to 7 cards. Higher tuples beat lower ones.
 
     The first number is the category: 0 high card, 1 pair, 2 two pair, 3 trips,
     4 straight, 5 flush, 6 full house, 7 quads, 8 straight flush.
     """
-    cards = list(cards)
-    values = [_RANK_VALUE[c.rank] for c in cards]
-
-    by_suit: dict[Suit, list[int]] = {}
-    for card in cards:
-        by_suit.setdefault(card.suit, []).append(_RANK_VALUE[card.rank])
-    flush = next((sorted(v, reverse=True) for v in by_suit.values() if len(v) >= 5), None)
-
-    if flush:
-        high = _straight_high(flush)
-        if high:
-            return (8, high)
-
-    counts = Counter(values)
-    groups = sorted(counts.items(), key=lambda item: (item[1], item[0]), reverse=True)
-    top_value, top_count = groups[0]
-    second_count = groups[1][1] if len(groups) > 1 else 0
-
-    if top_count == 4:
-        kicker = max(v for v in values if v != top_value)
-        return (7, top_value, kicker)
-
-    if top_count == 3 and second_count >= 2:
-        return (6, top_value, groups[1][0])
-
-    if flush:
-        return (5, *flush[:5])
-
-    high = _straight_high(values)
-    if high:
-        return (4, high)
-
-    if top_count == 3:
-        kickers = sorted((v for v in values if v != top_value), reverse=True)[:2]
-        return (3, top_value, *kickers)
-
-    if top_count == 2 and second_count == 2:
-        pairs = sorted((v for v, n in counts.items() if n == 2), reverse=True)[:2]
-        kicker = max(v for v in values if v not in pairs)
-        return (2, *pairs, kicker)
-
-    if top_count == 2:
-        kickers = sorted((v for v in values if v != top_value), reverse=True)[:3]
-        return (1, top_value, *kickers)
-
-    return (0, *sorted(values, reverse=True)[:5])
+    return _eval_codes([_CARD_CODE[c] for c in cards])
 
 
 def count_outs(hole_cards: Iterable[Card], community_cards: Iterable[Card]) -> int:
-    """Rough number of cards that complete a flush or straight draw (flop and turn only).
+    """Count unique unseen cards that give us a straight/flush (or better).
 
-    Only draws that use at least one of our hole cards count. Returns 0 if we
-    already hold a straight or better.
+    Unlike the old 9+4 heuristic, this enumerates the remaining deck so a card
+    that completes both a straight and a flush is counted once. Board-only
+    straights/flushes are not counted as our private draw.
     """
     hole = list(hole_cards)
     board = list(community_cards)
-    if len(board) not in (3, 4):
+    if len(board) not in (3, 4) or len(hole) != 2:
         return 0
 
-    cards = hole + board
-    if evaluate_hand(cards)[0] >= 4:
+    known = {_CARD_CODE[c] for c in hole + board}
+    current = _eval_codes([_CARD_CODE[c] for c in hole + board])
+    if current[0] >= 4:
         return 0
-
-    values = [_RANK_VALUE[c.rank] for c in cards]
-    board_values = [_RANK_VALUE[c.rank] for c in board]
 
     outs = 0
-
-    for suit, n in Counter(c.suit for c in cards).items():
-        if n == 4 and any(c.suit is suit for c in hole):
-            outs += 9
-
-    present = set(values)
-    for v in range(2, 15):
-        if v in present:
+    board_codes = [_CARD_CODE[c] for c in board]
+    for code in _ALL_CODES:
+        if code in known:
             continue
-        if _straight_high(values + [v]) is not None and _straight_high(board_values + [v]) is None:
-            outs += 4
-
-    return min(outs, 15)
-
-
-def _bias_opponents(drawn: list, deck: list, missing: int, min_chens: list[float], rng) -> None:
-    """Re-deals the hole cards of opponents who must hold a stronger-than-random hand.
-
-    Rejection sampling: tries a handful of fresh pairs and keeps the first one that
-    clears the opponent's minimum Chen score. If none does, the original deal stays.
-    """
-    used = set(drawn)
-
-    for i, min_chen in enumerate(min_chens):
-        if min_chen <= 0:
+        after = _eval_codes([_CARD_CODE[c] for c in hole + board] + [code])
+        if after[0] < 4:
             continue
-
-        start = missing + 2 * i
-        current = drawn[start:start + 2]
-        if hand_score(current) >= min_chen:
+        # On the turn, also ensure the made straight/flush is not simply the
+        # five-card community board that every remaining player shares.
+        board_after = _eval_codes(board_codes + [code]) if len(board) == 4 else None
+        if board_after is not None and after <= board_after:
             continue
-
-        for _ in range(20):
-            pair = rng.sample(deck, 2)
-            if pair[0] in used or pair[1] in used:
-                continue
-            if hand_score(pair) >= min_chen:
-                used.difference_update(current)
-                used.update(pair)
-                drawn[start:start + 2] = pair
-                break
+        outs += 1
+    return outs
 
 
 # Wall-clock budget: every decision has to come in well under the 1 second limit, even on a slow machine
 _DEADLINE = [float("inf")]
 _MIN_SAMPLES = 40
+_PAIR_SCORES: list = []
+
+
+def _pair_scores() -> list:
+    """Every two-card hand as (starting-hand score, code, code), built once on first use."""
+    if not _PAIR_SCORES:
+        for i in range(len(_FULL_DECK)):
+            for j in range(i + 1, len(_FULL_DECK)):
+                _PAIR_SCORES.append((hand_score((_FULL_DECK[i], _FULL_DECK[j])), _ALL_CODES[i], _ALL_CODES[j]))
+    return _PAIR_SCORES
 
 
 def estimate_equity(
@@ -214,56 +240,133 @@ def estimate_equity(
     samples: int = 1000,
     rng=None,
     opponent_min_chen: list[float] | None = None,
-) -> float:
-    """Monte Carlo estimate of our chance of winning the pot (ties count as a share).
+    opponent_range_modes: list[str] | None = None,
+    return_samples: bool = False,
+    pot_layers: list[tuple[float, tuple[int, ...]]] | None = None,
+):
+    """Monte Carlo showdown share against action-conditioned opponent ranges.
 
-    Deals the rest of the board and hands to every opponent, `samples` times.
-    `opponent_min_chen` (one entry per opponent, 0 = any hand) restricts that
-    opponent to hands scoring at least that on the Chen scale.
+    `opponent_range_modes` can contain:
+      * "basic_strong": exact top-three-tier range of the supplied baseline bot;
+      * "basic_weak": the complement of that range;
+      * "random" / "any_two": unrestricted cards.
+
+    Cards are dealt without replacement. Range candidates are re-filtered against
+    blockers each trial, so a collision never silently turns a tight range into
+    a random hand. The wall-clock deadline limits work on slower tournament hosts.
     """
     rng = rng if rng is not None else random
-
-    hole = list(hole_cards)
-    board = list(community_cards)
+    hole = [_CARD_CODE[c] for c in hole_cards]
+    board = [_CARD_CODE[c] for c in community_cards]
     known = set(hole) | set(board)
-    deck = [card for card in _FULL_DECK if card not in known]
+    if len(known) != len(hole) + len(board):
+        raise ValueError("Duplicate known cards")
+    deck = [code for code in _ALL_CODES if code not in known]
 
     missing = 5 - len(board)
-    n_opponents = max(1, min(n_opponents, (len(deck) - missing) // 2))
+    n_opponents = max(0, min(n_opponents, (len(deck) - missing) // 2))
+    if n_opponents == 0:
+        result = 1.0
+        return (result, 0) if return_samples else result
 
     min_chens = list(opponent_min_chen or [])[:n_opponents]
     min_chens += [0.0] * (n_opponents - len(min_chens))
-    ranged = any(m > 0 for m in min_chens)
+    modes = list(opponent_range_modes or [])[:n_opponents]
+    modes += [""] * (n_opponents - len(modes))
+
+    scored = None
+    candidates: dict[int, list[tuple[int, int]]] = {}
+    for i, (minimum, mode) in enumerate(zip(min_chens, modes)):
+        if mode == "basic_strong":
+            base = _BASIC_PAIR_CODES
+            options = list(base)
+        elif mode == "basic_weak":
+            options = list(_NONBASIC_PAIR_CODES)
+        elif minimum > 0:
+            if scored is None:
+                scored = _pair_scores()
+            options = [(a, b) for score, a, b in scored if score >= minimum]
+        else:
+            continue
+
+        # Block known hole/board cards before sampling. Opponent-vs-opponent
+        # blockers are checked afresh for every trial below.
+        options = [(a, b) for a, b in options if a in deck and b in deck]
+        if options:
+            candidates[i] = options
+
+    # A layer is (pot_amount, eligible_opponent_indices). Hero is implicitly
+    # eligible in every supplied layer. The denominator is only the money hero
+    # can actually win; unmatchable side-pot layers are deliberately omitted.
+    valid_layers = []
+    if pot_layers:
+        for amount, eligible in pot_layers:
+            indices = tuple(i for i in eligible if isinstance(i, int) and 0 <= i < n_opponents)
+            amount = max(0.0, float(amount))
+            if amount > 0 and indices:
+                valid_layers.append((amount, indices))
+    layer_total = sum(amount for amount, _ in valid_layers)
 
     wins = 0.0
     done = 0
-    for _ in range(samples):
+    for _ in range(max(1, samples)):
         if done >= _MIN_SAMPLES and done % 20 == 0 and time.perf_counter() > _DEADLINE[0]:
             break
         done += 1
-        drawn = rng.sample(deck, missing + 2 * n_opponents)
-        if ranged:
-            _bias_opponents(drawn, deck, missing, min_chens, rng)
 
+        remaining = set(deck)
+        hands: list[tuple[int, int] | None] = [None] * n_opponents
+
+        # Deal constrained opponents first. Choose only from combinations still
+        # available after all previously dealt hands, preserving exact ranges.
+        # Deal the narrowest ranges first to reduce range collisions in
+        # multiway pots (e.g. several opponents with similarly tight shove ranges).
+        for i, options in sorted(candidates.items(), key=lambda item: len(item[1])):
+            feasible = [(a, b) for a, b in options if a in remaining and b in remaining]
+            if feasible:
+                a, b = feasible[rng.randrange(len(feasible))]
+                hands[i] = (a, b)
+                remaining.remove(a)
+                remaining.remove(b)
+
+        open_seats = [i for i, hand in enumerate(hands) if hand is None]
+        draw_count = missing + 2 * len(open_seats)
+        drawn = rng.sample(list(remaining), draw_count)
         full_board = board + drawn[:missing]
-        mine = evaluate_hand(hole + full_board)
+        for k, i in enumerate(open_seats):
+            j = missing + 2 * k
+            hands[i] = (drawn[j], drawn[j + 1])
 
-        best = None
-        ties = 0
-        for i in range(n_opponents):
-            start = missing + 2 * i
-            theirs = evaluate_hand(drawn[start:start + 2] + full_board)
-            if best is None or theirs > best:
-                best, ties = theirs, 1
-            elif theirs == best:
-                ties += 1
+        mine = _eval_codes(hole + full_board)
+        opponent_values = []
+        for hand in hands:
+            assert hand is not None
+            opponent_values.append(_eval_codes([hand[0], hand[1]] + full_board))
 
-        if mine > best:
-            wins += 1
-        elif mine == best:
-            wins += 1 / (ties + 1)
+        if layer_total > 0:
+            # Multiway side pots do not require beating every opponent to win
+            # something. Evaluate each layer against only the players eligible
+            # for that layer, then express expected payout as a share of the
+            # total pot hero can contest.
+            payout_share = 0.0
+            for amount, eligible in valid_layers:
+                best = max(opponent_values[i] for i in eligible)
+                ties = sum(1 for i in eligible if opponent_values[i] == best)
+                if mine > best:
+                    payout_share += amount
+                elif mine == best:
+                    payout_share += amount / (ties + 1)
+            wins += payout_share / layer_total
+        else:
+            best_opponent = max(opponent_values) if opponent_values else None
+            if best_opponent is None or mine > best_opponent:
+                wins += 1.0
+            elif mine == best_opponent:
+                ties = sum(1 for value in opponent_values if value == best_opponent)
+                wins += 1.0 / (ties + 1)
 
-    return wins / max(1, done)
+    result = wins / max(1, done)
+    return (result, done) if return_samples else result
 
 
 def _build_chen_table() -> list[int]:
@@ -327,6 +430,32 @@ _RANK_CHAR = {
     Rank.ACE: "A", Rank.KING: "K", Rank.QUEEN: "Q", Rank.JACK: "J", Rank.TEN: "T", Rank.NINE: "9", Rank.EIGHT: "8",
     Rank.SEVEN: "7", Rank.SIX: "6", Rank.FIVE: "5", Rank.FOUR: "4", Rank.THREE: "3", Rank.TWO: "2",
 }
+
+
+# Exact first-three-tier continue/shove range of the benchmark bot supplied
+# with the project (98 of the 1,326 possible starting-card combinations).
+_BASIC_TIERS = (
+    {"AA", "KK", "QQ", "JJ", "AKs"},
+    {"AQs", "TT", "AK", "AJs", "KQs", "99"},
+    {"ATs", "AQ", "KJs", "88", "KTs", "QJs"},
+)
+_BASIC_HANDS = set().union(*_BASIC_TIERS)
+
+def _code_hand_label(a: int, b: int) -> str:
+    ra, rb = a >> 2, b >> 2
+    high, low = max(ra, rb), min(ra, rb)
+    label = _RANK_LETTER_BY_VALUE[high] + _RANK_LETTER_BY_VALUE[low]
+    if high != low:
+        label += "s" if (a & 3) == (b & 3) else ""
+    return label
+
+_RANK_LETTER_BY_VALUE = {i + 2: ch for i, ch in enumerate("23456789TJQKA")}
+_BASIC_PAIR_CODES = []
+_NONBASIC_PAIR_CODES = []
+for _i, _a in enumerate(_ALL_CODES):
+    for _b in _ALL_CODES[_i + 1:]:
+        (_BASIC_PAIR_CODES if _code_hand_label(_a, _b) in _BASIC_HANDS else _NONBASIC_PAIR_CODES).append((_a, _b))
+assert len(_BASIC_PAIR_CODES) == 98, f"benchmark range should contain 98 combos, got {len(_BASIC_PAIR_CODES)}"
 
 
 def _combos(key: str) -> int:
@@ -434,17 +563,21 @@ def _smooth(successes: float, trials: float, prior: float, weight: float) -> flo
 class _HandNotes:
     """What we've inferred about one player during the current hand."""
 
-    __slots__ = ("vpip", "pfr", "aggr_streets", "call_streets", "shove", "limp", "raise_bb", "bet_fracs")
+    __slots__ = ("vpip", "pfr", "aggr_streets", "call_streets", "continued_streets", "shove", "limp", "raise_bb", "bet_fracs", "start_stack")
 
     def __init__(self):
         self.vpip = False
         self.pfr = False
         self.aggr_streets: set[int] = set()
         self.call_streets: set[int] = set()
+        # Streets on which the player stayed in after facing one of our raises.
+        # This is more precise than inferring calls from stack deltas.
+        self.continued_streets: set[int] = set()
         self.shove = False
         self.limp = False
         self.raise_bb = 0.0                  # Size of their raise before the flop, in big blinds
         self.bet_fracs: dict[int, float] = {}  # Street -> size of their bet as a share of the pot
+        self.start_stack = 0
 
 
 class OpponentTracker:
@@ -524,6 +657,8 @@ class OpponentTracker:
         """Call on every game state of the current hand."""
         if big_blind > 0:
             self._hand_bb = big_blind
+        # Keep folded contributions in the level comparison: they remain in
+        # the pot and can identify the original raiser after folding to a re-raise.
         table_max = max((p.chips_bet for p in players), default=0)
         leaders = sum(1 for p in players if p.chips_bet == table_max)
 
@@ -542,17 +677,23 @@ class OpponentTracker:
                 continue
 
             notes = self._notes.setdefault(player.id, _HandNotes())
+            if notes.start_stack <= 0:
+                notes.start_stack = self._current[player.id][0]
             bet = player.chips_bet
             if bet <= 0:
                 continue
 
-            sole_leader = bet == table_max and leaders == 1
+            sole_leader = (not player.has_folded) and bet == table_max and leaders == 1
 
             if board_size == 0:
                 if big_blind <= 0:
                     continue
                 start = self._current[player.id][0]
-                if start > 0 and bet > big_blind and (player.chips_in_stack == 0 or bet >= 0.6 * start):
+                # A large raise is not automatically an all-in. The old 60%-of-stack
+                # threshold mislabeled many large but non-all-in opens as shoves,
+                # producing far too-tight ranges when facing them later.
+                near_all_in = player.chips_in_stack <= max(1, int(0.01 * start)) if start > 0 else player.chips_in_stack <= 0
+                if bet > 0 and near_all_in:
                     notes.shove = True
                 if bet > big_blind:
                     notes.vpip = True
@@ -624,6 +765,62 @@ class OpponentTracker:
 
     def hands_seen(self, player_id: int | None) -> int:
         return self._hands.get(player_id, 0) if player_id is not None else 0
+
+    def preflop_role(self, player_id: int | None) -> str | None:
+        """What this player did before the flop in the hand being played: raiser, limper, caller, shover or None."""
+        notes = self._notes.get(player_id) if player_id is not None else None
+        if notes is None:
+            return None
+        if notes.shove:
+            return "shover"
+        if notes.pfr:
+            return "raiser"
+        if notes.limp:
+            return "limper"
+        if notes.vpip:
+            return "caller"
+        return None
+
+    def postflop_role(self, player_id: int | None, board_size: int) -> str | None:
+        """Observed role on a street: aggressor, caller, or unknown.
+
+        The role is inferred from successive snapshots. It is deliberately
+        conservative when several actions happened between our decisions.
+        """
+        notes = self._notes.get(player_id) if player_id is not None else None
+        if notes is None:
+            return None
+        if board_size in notes.aggr_streets:
+            return "aggressor"
+        if board_size in notes.call_streets:
+            return "caller"
+        return None
+
+    def aggressive_streets(self, player_id: int | None) -> tuple[int, ...]:
+        notes = self._notes.get(player_id) if player_id is not None else None
+        return tuple(sorted(notes.aggr_streets)) if notes is not None else ()
+
+    def record_continued_vs_our_bet(self, player_id: int | None, board_size: int) -> None:
+        """Record that this player did not fold after facing one of our bets."""
+        if player_id is None or board_size not in (0, 3, 4, 5):
+            return
+        self._notes.setdefault(player_id, _HandNotes()).continued_streets.add(board_size)
+
+    def continued_vs_our_bet(self, player_id: int | None) -> tuple[int, ...]:
+        notes = self._notes.get(player_id) if player_id is not None else None
+        return tuple(sorted(notes.continued_streets)) if notes is not None else ()
+
+    def bet_fraction(self, player_id: int | None, board_size: int) -> float | None:
+        notes = self._notes.get(player_id) if player_id is not None else None
+        return notes.bet_fracs.get(board_size) if notes is not None else None
+
+    def starting_stack(self, player_id: int | None) -> int:
+        """Estimated stack at the first snapshot of this hand."""
+        notes = self._notes.get(player_id) if player_id is not None else None
+        if notes is not None and notes.start_stack > 0:
+            return notes.start_stack
+        current = self._current.get(player_id) if player_id is not None else None
+        return current[0] if current else 0
 
     def vpip(self, player_id: int | None) -> float:
         if player_id is None:
@@ -885,31 +1082,100 @@ class OpponentTracker:
 
 # ------------------------------------------------------------------------------ Bot
 
+def _state_players(state: GameState) -> list[Player]:
+    """Unique table players, always including our own player exactly once."""
+    me = state.my_player
+    raw = list(getattr(state, "players", []) or [])
+    result: list[Player] = []
+    seen_ids = set()
+    seen_objects = set()
+    for player in raw + [me]:
+        if id(player) in seen_objects:
+            continue
+        pid = getattr(player, "id", None)
+        if pid is not None:
+            if pid in seen_ids:
+                # Prefer the explicit my_player object for the hero's seat.
+                if player is me:
+                    result = [p for p in result if getattr(p, "id", None) != pid]
+                    result.append(me)
+                continue
+            seen_ids.add(pid)
+        seen_objects.add(id(player))
+        result.append(player)
+    return result
+
+
+# The original engine-facing bot treats GameState.chips_in_pot as the total pot,
+# including the live chips_bet contributions. Set this to False only if your
+# engine instead reports the pot excluding current-street bets.
+POT_INCLUDES_CURRENT_BETS = True
+
+
+def _pot_total(state: GameState) -> int:
+    """Return the complete pot using the convention used by Claude's source."""
+    pot = max(0, int(getattr(state, "chips_in_pot", 0) or 0))
+    if not POT_INCLUDES_CURRENT_BETS:
+        pot += sum(max(0, int(getattr(p, "chips_bet", 0) or 0)) for p in _state_players(state))
+    return max(1, pot)
+
+
+def _contestable_pot_after_call(state: GameState, call_cost: int) -> int:
+    """Pot hero can win after calling, excluding unmatched current-street overbets."""
+    me = state.my_player
+    call_cost = max(0, min(int(call_cost), max(0, int(me.chips_in_stack))))
+    hero_final = max(0, int(me.chips_bet)) + call_cost
+
+    if POT_INCLUDES_CURRENT_BETS:
+        total = max(0, int(getattr(state, "chips_in_pot", 0) or 0)) + call_cost
+        for player in _state_players(state):
+            if player is me or (getattr(me, "id", None) is not None and getattr(player, "id", None) == me.id):
+                continue
+            contribution = max(0, int(getattr(player, "chips_bet", 0) or 0))
+            total -= max(0, contribution - hero_final)
+        return max(1, total)
+
+    # Alternate convention: chips_in_pot excludes all current-street contributions.
+    total = max(0, int(getattr(state, "chips_in_pot", 0) or 0)) + hero_final
+    for player in _state_players(state):
+        if player is me or (getattr(me, "id", None) is not None and getattr(player, "id", None) == me.id):
+            continue
+        contribution = max(0, int(getattr(player, "chips_bet", 0) or 0))
+        total += min(contribution, hero_final)
+    return max(1, total)
+
+
+def _pot_odds(state: GameState, call_cost: int) -> float:
+    """Break-even equity for calling, using only the amount of pot hero can contest."""
+    cost = max(0, min(int(call_cost), max(0, int(state.my_player.chips_in_stack))))
+    return 0.0 if cost == 0 else cost / _contestable_pot_after_call(state, cost)
+
+
 class PokerBot:
     # Premium hands: a Chen score above this commits us all the way (AA = 20, KK = 16)
-    PREMIUM_SCORE = 13.9
+    PREMIUM_SCORE = 13.733
     # Against the most aggressive opponents the bar drops by this much (QQ = 14 then qualifies)
-    MAX_PREMIUM_DROP = 4.311
+    MAX_PREMIUM_DROP = 4.114
     # Over a raise, premiums re-raise to ~3x, unless that would commit this share of our stack
-    PREMIUM_SHOVE_FRACTION = 0.295
+    PREMIUM_SHOVE_FRACTION = 0.225
 
     # Aggression (average fraction of stack committed per hand) mapped onto 0..1
     AGGRESSION_FLOOR = 0.12
     AGGRESSION_CEILING = 0.40
 
     # Short stacks: at or below this many big blinds we shove or fold preflop
-    PUSH_FOLD_BB = 10.903
+    PUSH_FOLD_BB = 10.595
     PUSH_MIN_CHEN_AT_3BB = 4.831     # Chen score needed to shove with ~3 big blinds...
     PUSH_MIN_CHEN_PER_BB = 0.614     # ...rising by this much per extra big blind
     PUSH_MIN_CHEN_CAP = 9.228
     PUSH_POSITION_WEIGHT = 3.0     # Best vs worst position swing, in Chen points
     PUSH_HEADS_UP_BONUS = 1.0      # Shove this much looser heads-up
-    PUSH_CALL_CHEN = 6.625             # Chen needed to just call a small bet when short
+    PUSH_CALL_CHEN = 7.002             # Chen needed to just call a small bet when short
 
     # Stack awareness. "M" is our chips divided by what one orbit of blinds and antes costs (in big blinds)
-    URGENCY_START_M = 22.0         # Below this we start loosening up...
+    URGENCY_START_M = 22.964         # Below this we start loosening up...
     URGENCY_FULL_M = 9.0           # ...and are fully desperate here
-    URGENCY_SCORE_BONUS = 2.5      # Extra Chen points for opening/calling at full urgency
+    URGENCY_SCORE_BONUS = 2.309      # Extra Chen points for opening/calling at full urgency
     URGENCY_STEAL_BONUS = 0.5      # Steals this much more often at full urgency
     URGENCY_VALUE_DISCOUNT = 0.05  # Bets with this much less equity at full urgency
     URGENCY_BLUFF_FREQ = 0.5       # Chance of betting a decent hand that missed, at full urgency
@@ -922,8 +1188,8 @@ class PokerBot:
     # 1. Early busts: while stacks are deep, a lost big pot ends our tournament, so ask for more before risking it
     DEEP_CAUTION_START_M = 25.0    # Caution starts growing above this M...
     DEEP_CAUTION_FULL_M = 50.0     # ...and is full here
-    DEEP_CALLOFF_EXTRA = 0.06      # Extra equity margin to call off a big preflop bet at full caution
-    DEEP_CALL_EXTRA = 0.04         # Extra equity margin to call a postflop bet at full caution
+    DEEP_CALLOFF_EXTRA = 0.048      # Extra equity margin to call off a big preflop bet at full caution
+    DEEP_CALL_EXTRA = 0.042         # Extra equity margin to call a postflop bet at full caution
     DEEP_RAISE_EXTRA = 0.03        # Extra equity to raise postflop at full caution
     DEEP_BLUFF_STACK_SHARE = 0.25  # While deep a bluff may only cost this share of our chips
 
@@ -931,35 +1197,52 @@ class PokerBot:
     USE_PUSH_CHART = True
     PUSH_CHART = ((2.0, 1.00), (3.0, 0.97), (4.0, 0.85), (5.0, 0.72), (6.0, 0.62), (8.0, 0.48), (10.0, 0.40), (12.0, 0.32), (16.0, 0.22))
     PUSH_MULTIWAY_PENALTY = 0.10   # Each extra opponent still to act trims the shove range by this share
-    PUSH_LEADER_FACTOR = 0.80      # ICM: a chip leader has more to lose from a coin flip
-    LEADER_CALL_EXTRA = 0.03       # ...and wants more equity to call off
+    PUSH_LEADER_FACTOR = 0.808      # ICM: a chip leader has more to lose from a coin flip
+    LEADER_CALL_EXTRA = 0.031       # ...and wants more equity to call off
 
     # 4. Exploiting players who give up: bet whenever checked to, isolate their limps
     EXPLOIT_MIN_FOLD = 0.62        # All opponents must fold at least this often to a postflop bet
-    EXPLOIT_BET_FREQ = 0.85
+    EXPLOIT_BET_FREQ = 0.834
     EXPLOIT_BET_FRACTION = 0.50
     ISOLATE_SIZE_BB = 4.0
 
     # Calling big preflop bets by equity against the bettor's shoving range
     CALLOFF_MIN_STACK_SHARE = 0.15
-    CALLOFF_MARGIN = 0.09
-    SHORT_SHOVE_SHARE = 0.55       # Assumed share of hands a short stack (<= PUSH_FOLD_BB) shoves
+    CALLOFF_MARGIN = 0.092
+    SHORT_SHOVE_SHARE = 0.55       # Default short-stack shove range for unknown non-baseline opponents
+    EXPLOIT_BASELINE_SHORT_ANY_TWO = True
+    EXPLOIT_BASELINE_DEEP_TOP_THREE = True
+    BASELINE_DEEP_BB = 10.0
+    BASELINE_FOLD_TO_FLOP_BET = 0.91
 
     # Non-premium preflop play
-    RAISE_MIN_SCORE = 9.182       # Adjusted score needed to raise
-    THREE_BET_MIN_SCORE = 12.516  # Adjusted score needed to raise over someone else's raise
-    CALL_BASE_SCORE = 4.548       # Adjusted score at which we'd pay nothing; each point above = 1 big blind
-    AGGRESSION_LOOSENING = 2.094  # Extra score points granted against a maximally aggressive bettor
-    POSITION_WEIGHT = 1.763       # Best vs worst position swing, in Chen points (+/- half of this)
+    RAISE_MIN_SCORE = 9.387       # Adjusted score needed to raise
+    THREE_BET_MIN_SCORE = 12.484  # Adjusted score needed to raise over someone else's raise
+    CALL_BASE_SCORE = 4.478       # Adjusted score at which we'd pay nothing; each point above = 1 big blind
+    AGGRESSION_LOOSENING = 2.035  # Extra score points granted against a maximally aggressive bettor
+    POSITION_WEIGHT = 1.584       # Best vs worst position swing, in Chen points (+/- half of this)
+
+    # Preflop actions carried into postflop ranges: a raiser holds their top PFR share of hands, a caller their top VPIP share
+    PF_RANGE_WEIGHT = 1.001          # 0 switches this off, 1 uses the full restriction
+    PF_RAISER_SCALE = 1.039
+    PF_CALLER_SCALE = 0.993
+
+    # Raiser-aware preflop play and 4-bets
+    RAISER_PFR_WEIGHT = 6.49        # Score bonus per point of PFR above a stranger's when facing their raise
+    RAISER_SIZE_PENALTY = 0.357     # Score penalty per big blind a raise is above 3x
+    FOUR_BET_MIN_SCORE = 10.833      # Hand score (with position) needed to re-raise a 3-bet after we opened
+    FOUR_BET_FREQ = 0.601
+    FOUR_BET_MAX_STACK_SHARE = 0.30
+    PUSH_SHARE_SCALE = 1.006         # Scales the whole push chart (wider above 1, tighter below)
 
     # Steals and bluffs (all scaled by how often the opponents we face fold to bets)
-    STEAL_BASE_FREQ = 0.9
+    STEAL_BASE_FREQ = 0.934
     STEAL_MIN_CHEN = -5
     STEAL_MIN_POSITION = 0.2
     STEAL_SIZE_BB = 2.5
-    CBET_BASE_FREQ = 0.594
+    CBET_BASE_FREQ = 0.558
     CBET_FRACTION = 0.50
-    SEMI_BLUFF_BASE_FREQ = 0.411
+    SEMI_BLUFF_BASE_FREQ = 0.41
     SEMI_BLUFF_MIN_OUTS = 8
     SEMI_BLUFF_FRACTION = 0.60
     SEMI_BLUFF_RAISE_FREQ = 0.30   # Raising a bet with a big combo draw
@@ -970,27 +1253,44 @@ class PokerBot:
     # Post flop play
     # How many knocked-out opponents to print a report for per run (env CLAUDE_REPORTS: 0 = none, -1 = no limit)
     REPORT_LIMIT = [40]
-    TIME_BUDGET = 0.35             # Seconds of equity sampling allowed per decision
-    EQUITY_SAMPLES = 150           # Monte Carlo deals per decision
-    EXTRA_SAMPLES = 450            # Added when the first estimate lands close to a decision threshold
+    TIME_BUDGET = 0.28             # Seconds of equity sampling allowed per decision
+    EQUITY_SAMPLES = 250           # Monte Carlo deals per decision
+    EXTRA_SAMPLES = 750            # Added when the first estimate lands close to a decision threshold
     EQUITY_UNCERTAIN_BAND = 0.06
-    COMMIT_THRESHOLD = 0.822        # Once we've put in more than this share of our chips, we stop folding lightly
-    COMMITTED_SHOVE_EQUITY = 0.584  # ...and shove only if we have at least this much equity
-    VALUE_BET_EQUITY = 0.546        # Equity needed to bet when we could check
-    RAISE_EQUITY = 0.7            # Equity needed to raise a bet
-    CALL_MARGIN = 0.044             # Equity we want on top of the pot odds before calling
-    MIN_BET_FRACTION = 0.343        # Bet size as a fraction of the pot at 50% equity...
-    MAX_BET_FRACTION = 1.083        # ...rising to this at 100% equity
+    COMMIT_THRESHOLD = 0.828        # Once we've put in more than this share of our chips, we stop folding lightly
+    COMMITTED_SHOVE_EQUITY = 0.608  # ...and shove only if we have at least this much equity
+    VALUE_BET_EQUITY = 0.541        # Equity needed to bet when we could check
+    RAISE_EQUITY = 0.703            # Equity needed to raise a bet
+    CALL_MARGIN = 0.047             # Equity we want on top of the pot odds before calling
+    MIN_BET_FRACTION = 0.328        # Bet size as a fraction of the pot at 50% equity...
+    MAX_BET_FRACTION = 1.15        # ...rising to this at 100% equity
     MAX_BET_FRACTION_BULLIED = 1.25
     BET_SIZE_NOISE = 0.12          # Bet sizes are randomised by +/- this much
     POSITION_EQUITY_WEIGHT = 0.059  # Best vs worst position swing in equity
     IMPLIED_ODDS_BONUS = 0.10      # Cheaper effective price for draws when stacks are deep
     IMPLIED_ODDS_STACK_POTS = 3.0  # "Deep" = both stacks exceed this many pots
     STATION_VALUE_DISCOUNT = 0.03  # Value bet thinner against calling stations
+    STATION_VALUE_SIZE_BONUS = 0.18  # Extract more when a genuine calling station is in the pot
+    WET_BOARD_VALUE_SIZE_BONUS = 0.24  # Charge draws more on coordinated boards
+
+    # Lightweight local-best-response (LBR) bet selection. This compares a few
+    # practical sizes using each opponent's observed fold tendency, without
+    # running an expensive full game-tree solve at decision time.
+    USE_LBR_BET_SELECTION = True
+    LBR_BET_FRACTIONS = (0.33, 0.50, 0.75)
+    LBR_SIZE_FOLD_SLOPE = 0.085
+    LBR_CALL_RANGE_PENALTY = {
+        UNKNOWN: 0.065, SHOVER: 0.035, TIGHT_SHOVER: 0.090, MANIAC: 0.040,
+        STATION: 0.020, FOLDER: 0.105, NIT: 0.115, LIMPER: 0.055, MIN_RAISER: 0.060,
+    }
+    LBR_MIN_EV_EDGE = 0.012  # Require an estimated gain over checking of at least 1.2% of pot
+    LBR_MIX_GAP = 0.025      # Mix among sizes whose EV is within 2.5% of the pot from best
+    LBR_MIX_TEMPERATURE = 0.015  # Softmax temperature for close EV candidates
+    LBR_MAX_STACK_FRACTION = 0.40  # Avoid committing a deep stack with a one-street approximation
 
     # Opponent hand ranges when they bet: they need at least this Chen score
-    RANGE_BASE = 2.872
-    RANGE_SIZE_WEIGHT = 5.949     # Bigger bets mean stronger ranges
+    RANGE_BASE = 2.933
+    RANGE_SIZE_WEIGHT = 7.058     # Bigger bets mean stronger ranges
     RANGE_LOOSE_WEIGHT = 6.0    # Loose players (high VPIP) have weaker ranges
     RANGE_PASSIVE_WEIGHT = 4.0  # Passive players betting means strength
     RANGE_TIGHT_WEIGHT = 5.0    # Rare preflop raisers betting means strength
@@ -1029,6 +1329,11 @@ class PokerBot:
         self._hand_seen: dict[int, int] = {}   # Opponent id -> their stack when we last saw them this hand
         self._reported: set[int] = set()
 
+        # Lightweight tournament audit. Results are finalised when the next
+        # hand is observed, so they do not require any engine API changes.
+        self._audit_current: dict | None = None
+        self._audit_history: list[dict] = []
+
     # ------------------------------------------------------------------ public
 
     def decide(self, state: GameState) -> Action:
@@ -1043,6 +1348,7 @@ class PokerBot:
         else:
             action = self._pre_flop(state)
 
+        self._record_audit_decision(state, action)
         self._note_pressure(state, action)
         self._note_our_raise(state)
         return action
@@ -1076,6 +1382,7 @@ class PokerBot:
             or state.chips_in_pot < self._pot
         )
         if new_hand:
+            self._finish_audit_hand(total_now + max(0, int(getattr(state, "ante", 0) or 0)))
             self.tracker.end_hand()
 
         if new_hand or (self._hole_cards is None and self._pending_targets):
@@ -1087,20 +1394,217 @@ class PokerBot:
         if new_hand or self._hole_cards is None:
             self._start_chips = total_now
             self._lowest_stack = me.chips_in_stack
+            self._start_audit_hand(state, total_now)
         else:
             self._lowest_stack = min(self._lowest_stack, me.chips_in_stack)
 
         if new_hand:
             self._report_knockouts(state)
-        for player in state.players:
-            if player.id is not None and player is not me:
+        table_players = _state_players(state)
+        for player in table_players:
+            if player.id is not None and not self._is_me(player, me):
                 self._hand_seen[player.id] = player.chips_in_stack
-        self.tracker.observe(state.players, len(state.community_cards), self._big_blind(state), pot=state.chips_in_pot)
-        self.tracker.observe([me], actions=False)
+        self.tracker.observe(table_players, len(state.community_cards), self._big_blind(state), pot=_pot_total(state))
 
         self._hole_cards = hole
         self._board_size = len(state.community_cards)
         self._pot = state.chips_in_pot
+
+    def _start_audit_hand(self, state: GameState, total_now: int) -> None:
+        """Start a compact record so later tournament losses can be attributed."""
+        me = state.my_player
+        try:
+            codes = [_CARD_CODE[c] for c in me.hole_cards]
+            label = _code_hand_label(codes[0], codes[1]) if len(codes) == 2 else "??"
+            score = round(hand_score(me.hole_cards), 2) if len(codes) == 2 else None
+        except Exception:
+            label, score = "??", None
+
+        bb = max(1, self._big_blind(state))
+        if score is None:
+            strength_bucket = "unknown"
+        elif score >= 13.5:
+            strength_bucket = "premium"
+        elif score >= 10.0:
+            strength_bucket = "strong"
+        elif score >= 6.0:
+            strength_bucket = "playable"
+        else:
+            strength_bucket = "speculative"
+        stack_bb = total_now / bb
+        stack_bucket = "short" if stack_bb <= 10 else ("medium" if stack_bb <= 25 else "deep")
+        opponent_kinds = sorted({self.tracker.classify(p.id) for p in self._opponents(state)})
+        self._audit_current = {
+            "start_total": int(total_now + max(0, int(getattr(state, "ante", 0) or 0))),
+            "start_stack": int(total_now),
+            "start_stack_bb": round(stack_bb, 2),
+            "stack_bucket": stack_bucket,
+            "hole": label,
+            "preflop_score": score,
+            "hand_bucket": strength_bucket,
+            "opponent_kinds": opponent_kinds,
+            "decisions": 0,
+            "action_counts": {"fold": 0, "check": 0, "call": 0, "raise": 0},
+            "street_counts": {"preflop": 0, "flop": 0, "turn": 0, "river": 0},
+            "max_street": 0,
+            "max_pot": 0,
+            "max_to_call": 0,
+            "chips_called": 0,
+            "chips_raised": 0,
+            "called_large_bet": False,
+            "called_preflop_raise": False,
+            "called_postflop_bet": False,
+            "went_all_in": False,
+            "opponents_seen": len(self._opponents(state)),
+            "big_blind": bb,
+        }
+
+    def _record_audit_decision(self, state: GameState, action: Action) -> None:
+        record = self._audit_current
+        if record is None:
+            self._start_audit_hand(state, state.my_player.chips_in_stack + state.my_player.chips_bet)
+            record = self._audit_current
+        if record is None:
+            return
+
+        street_n = len(state.community_cards)
+        street = "preflop" if street_n == 0 else ("flop" if street_n == 3 else ("turn" if street_n == 4 else "river"))
+        # The production engine uses string enum values, while the supplied
+        # harness uses integer enum values. Normalize both without assuming
+        # that Enum.value is a string.
+        raw_kind = getattr(action, "kind", None)
+        raw_value = getattr(raw_kind, "value", None)
+        if isinstance(raw_value, str):
+            kind = raw_value.lower()
+        elif getattr(raw_kind, "name", None):
+            kind = str(raw_kind.name).lower()
+        elif isinstance(raw_kind, str):
+            kind = raw_kind.lower()
+        else:
+            kind = str(raw_kind).lower()
+        if kind not in record["action_counts"]:
+            kind = "check"
+        to_call = self._to_call(state)
+        record["decisions"] += 1
+        record["action_counts"][kind] += 1
+        record["street_counts"][street] += 1
+        record["max_street"] = max(record["max_street"], street_n)
+        record["max_pot"] = max(record["max_pot"], _pot_total(state))
+        record["max_to_call"] = max(record["max_to_call"], to_call)
+        if kind == "call":
+            record["chips_called"] += to_call
+            if to_call >= 0.15 * max(1, record["start_stack"]):
+                record["called_large_bet"] = True
+            if street_n == 0 and to_call > record["big_blind"]:
+                record["called_preflop_raise"] = True
+            elif street_n > 0 and to_call > 0:
+                record["called_postflop_bet"] = True
+            if to_call >= state.my_player.chips_in_stack:
+                record["went_all_in"] = True
+        elif kind == "raise":
+            amount = max(0, int(getattr(action, "amount", 0) or 0))
+            record["chips_raised"] += amount
+            if amount >= max(0, state.my_player.chips_in_stack - to_call):
+                record["went_all_in"] = True
+
+    def _finish_audit_hand(self, end_total: int) -> None:
+        record = self._audit_current
+        if record is None:
+            return
+        completed = dict(record)
+        completed["net_chips"] = int(end_total - record["start_total"])
+        completed["net_bb"] = round(completed["net_chips"] / max(1, record["big_blind"]), 3)
+        completed["result"] = "win" if completed["net_chips"] > 0 else ("loss" if completed["net_chips"] < 0 else "break_even")
+        self._audit_history.append(completed)
+        if len(self._audit_history) > 1000:
+            del self._audit_history[:len(self._audit_history) - 1000]
+        self._audit_current = None
+        self._export_diagnostics_if_enabled()
+
+    def _export_diagnostics_if_enabled(self) -> None:
+        """Optionally keep an up-to-date JSON report outside the bot process."""
+        path = os.environ.get("POKER_DIAGNOSTICS_PATH", "").strip()
+        if not path:
+            return
+        temporary = path + ".tmp"
+        try:
+            with open(temporary, "w", encoding="utf-8") as output:
+                json.dump(self.diagnostics(), output, indent=2)
+            os.replace(temporary, path)
+        except (OSError, TypeError, ValueError):
+            # Diagnostics must never break a poker decision because of a file
+            # permission, path, or serialization issue. The in-memory report
+            # remains available through get_diagnostics().
+            try:
+                if os.path.exists(temporary):
+                    os.remove(temporary)
+            except OSError:
+                pass
+
+    def diagnostics(self) -> dict:
+        """Summarise observed hand outcomes and where large losses correlate."""
+        hands = self._audit_history
+        if not hands:
+            return {"completed_hands": 0, "message": "No completed hand results observed yet; results are recorded when the next hand begins."}
+
+        def stats(group: list[dict]) -> dict:
+            if not group:
+                return {"hands": 0, "net_chips": 0, "average_net_chips": 0.0, "win_rate": 0.0}
+            net = sum(h["net_chips"] for h in group)
+            return {
+                "hands": len(group),
+                "net_chips": net,
+                "average_net_chips": round(net / len(group), 2),
+                "win_rate": round(sum(h["net_chips"] > 0 for h in group) / len(group), 3),
+                "loss_rate": round(sum(h["net_chips"] < 0 for h in group) / len(group), 3),
+            }
+
+        groups = {
+            "preflop_only": [h for h in hands if h["max_street"] == 0],
+            "flop_reached": [h for h in hands if h["max_street"] >= 3],
+            "turn_reached": [h for h in hands if h["max_street"] >= 4],
+            "river_reached": [h for h in hands if h["max_street"] >= 5],
+            "hands_with_calls": [h for h in hands if h["action_counts"]["call"]],
+            "hands_with_raises": [h for h in hands if h["action_counts"]["raise"]],
+            "hands_went_all_in": [h for h in hands if h["went_all_in"]],
+            "called_large_bet": [h for h in hands if h["called_large_bet"]],
+            "called_preflop_raise": [h for h in hands if h["called_preflop_raise"]],
+            "called_postflop_bet": [h for h in hands if h["called_postflop_bet"]],
+        }
+        for bucket in ("premium", "strong", "playable", "speculative", "unknown"):
+            groups[f"starting_hand_{bucket}"] = [h for h in hands if h["hand_bucket"] == bucket]
+        for bucket in ("short", "medium", "deep"):
+            groups[f"stack_{bucket}"] = [h for h in hands if h["stack_bucket"] == bucket]
+
+        # Candidate leaks are only surfaced when a group has enough hands to
+        # avoid overreacting to one unlucky all-in. These are correlations, not
+        # proof that the associated action caused the loss.
+        leak_candidates = []
+        for name, group in groups.items():
+            if len(group) >= 5:
+                summary = stats(group)
+                if summary["average_net_chips"] < 0:
+                    leak_candidates.append({"situation": name, **summary})
+        leak_candidates.sort(key=lambda item: item["average_net_chips"])
+
+        opponent_groups: dict[str, list[dict]] = {}
+        for hand in hands:
+            for kind in hand.get("opponent_kinds", []):
+                opponent_groups.setdefault(kind, []).append(hand)
+        opponent_performance = {kind: stats(group) for kind, group in opponent_groups.items() if len(group) >= 5}
+
+        return {
+            "completed_hands": len(hands),
+            "total_net_chips": sum(h["net_chips"] for h in hands),
+            "average_net_chips": round(sum(h["net_chips"] for h in hands) / len(hands), 2),
+            "win_rate": round(sum(h["net_chips"] > 0 for h in hands) / len(hands), 3),
+            "net_bb_per_100": round(100 * sum(h["net_bb"] for h in hands) / len(hands), 2),
+            "by_situation": {name: stats(group) for name, group in groups.items()},
+            "candidate_leaks": leak_candidates,
+            "by_opponent_type": opponent_performance,
+            "worst_hands": sorted(hands, key=lambda h: h["net_chips"])[:10],
+            "recent_hands": hands[-20:],
+        }
 
     def _report_knockouts(self, state: GameState) -> None:
         """A new hand has started. Anyone who was all in last hand and is no longer at the table has gone out: print what we thought of them."""
@@ -1132,6 +1636,11 @@ class PokerBot:
             if player is not None:
                 raised_back = not player.has_folded and player.chips_bet > state.my_player.chips_bet
                 self.tracker.record_fold_to_bet(player_id, player.has_folded, self._street_at_bet == 0, raised_back)
+                if not player.has_folded:
+                    # We now know they continued against this exact bet. Store
+                    # the street so later bluffs are less optimistic about fold
+                    # equity, even when chips_bet has reset at the next street.
+                    self.tracker.record_continued_vs_our_bet(player_id, self._street_at_bet)
 
         self._pending_targets = []
 
@@ -1155,7 +1664,7 @@ class PokerBot:
         me = state.my_player
         self._pending_targets = [p.id for p in self._opponents(state) if p.id is not None]
         self._total_at_bet = me.chips_in_stack + me.chips_bet
-        self._pot_at_bet = state.chips_in_pot
+        self._pot_at_bet = _pot_total(state)
         self._street_at_bet = len(state.community_cards)
 
         if not state.community_cards:
@@ -1171,16 +1680,21 @@ class PokerBot:
     def _note_pressure(self, state: GameState, action: Action) -> None:
         """Remembers every bet we faced, and whether we folded a decent hand to it."""
         to_call = self._to_call(state)
-        minimum = 0 if state.community_cards else self._big_blind(state)  # Preflop, the blind alone isn't pressure
-        if to_call <= minimum:
-            return
-
         opponents = self._opponents(state)
         if not opponents:
             return
+        if state.community_cards:
+            if to_call <= 0:
+                return
+        else:
+            # A preflop contribution above one big blind is a raise, even if
+            # the big blind only has one more blind to call.
+            if max((p.chips_bet for p in opponents), default=0) <= self._big_blind(state):
+                return
 
         folded = action.kind is Action.Kind.FOLD and self._decent_hand
-        self.tracker.record_pressure(self._bettor(opponents).id, folded)
+        bettor = self._bettor(opponents, board_size=len(state.community_cards), preflop=not bool(state.community_cards))
+        self.tracker.record_pressure(bettor.id, folded)
 
     # ------------------------------------------------------------------ preflop
 
@@ -1191,17 +1705,41 @@ class PokerBot:
         stack = me.chips_in_stack
         opponents = self._opponents(state)
         n_opponents = max(1, len(opponents))
+        facing_raise = any(p.chips_bet > bb for p in opponents)
         level = max(self._aggression_level(opponents, to_call), self._bully_level(opponents, to_call))
         chen = hand_score(me.hole_cards)
-        position = self._position_factor(state)
+        position = self._position_factor(state, preflop=True)
         self._decent_hand = chen >= self.DECENT_HAND_CHEN
 
         # Everyone else has folded: nothing to play against
         if not opponents:
-            return Action.check() if to_call == 0 else Action.call()
+            return Action.check()
+        if to_call == 0 and not any(p.chips_in_stack > 0 for p in opponents):
+            return Action.check()
 
         m = self._m_eff(state)
         urgency = self._urgency(m)
+
+        # An all-in cannot be re-raised. More importantly, premium starting hands
+        # must still be priced against the shover's range: QQ is not an automatic
+        # call against a deep-stack push/fold bot whose shove range is only 7.4%.
+        highest_opponent = self._bettor(opponents, preflop=True)
+        another_player_can_respond = any(
+            p is not highest_opponent and p.chips_in_stack > 0 for p in opponents
+        )
+        facing_all_in = (
+            to_call > 0
+            and highest_opponent.chips_in_stack <= 0
+            and highest_opponent.chips_bet > me.chips_bet
+            and not another_player_can_respond
+        )
+        if facing_all_in:
+            ranges, range_modes = self._preflop_ranges(state, opponents, to_call, bb)
+            required, pot_layers = self._call_price(state, opponents, to_call)
+            margin = self.CALLOFF_MARGIN + self.DEEP_CALLOFF_EXTRA * self._deep_caution(m)
+            equity = self._equity(me.hole_cards, [], len(opponents), ranges,
+                                  [required + margin], range_modes, pot_layers)
+            return Action.call() if equity >= required + margin else Action.fold()
 
         # Short stack: shove or fold
         if m <= self.PUSH_FOLD_BB:
@@ -1210,33 +1748,62 @@ class PokerBot:
         # Premium hands: build the pot, and if anyone raises, re-raise (all-in if it's getting big)
         premium_threshold = self.PREMIUM_SCORE - self.MAX_PREMIUM_DROP * level
         if chen > premium_threshold:
-            if to_call > bb:
+            if facing_raise and to_call > 0:
                 if 3 * to_call >= self.PREMIUM_SHOVE_FRACTION * stack:
                     return self._all_in(state, to_call)
                 return self._raise(state, 2 * to_call, to_call)
 
             return self._raise(state, bb * (3 + n_opponents), to_call)
 
+        # We opened and got 3-bet: re-raise with a strong (not premium) hand instead of just calling or folding
+        if self._was_aggressor and facing_raise and to_call > 0 and to_call <= self.FOUR_BET_MAX_STACK_SHARE * stack:
+            if chen + (position - 0.5) * self.POSITION_WEIGHT >= self.FOUR_BET_MIN_SCORE and self._rng.random() < self.FOUR_BET_FREQ:
+                return self._raise(state, 2.2 * to_call, to_call)
+
         # A big bet in front of us: call off by equity against the bettor's shoving range
-        if opponents and to_call > bb and to_call >= self.CALLOFF_MIN_STACK_SHARE * stack:
-            pot = max(state.chips_in_pot, 1)
-            required = to_call / (pot + to_call)
-            ranges = self._preflop_ranges(state, opponents, to_call, bb)
+        if opponents and facing_raise and to_call > 0 and to_call >= self.CALLOFF_MIN_STACK_SHARE * stack:
+            ranges, range_modes = self._preflop_ranges(state, opponents, to_call, bb)
+            required, pot_layers = self._call_price(state, opponents, to_call)
             margin = self.CALLOFF_MARGIN + self.DEEP_CALLOFF_EXTRA * self._deep_caution(m)
-            equity = self._equity(me.hole_cards, [], len(opponents), ranges, [required + margin])
+            equity = self._equity(me.hole_cards, [], len(opponents), ranges,
+                                  [required + margin], range_modes, pot_layers)
             if equity >= required + margin:
                 return self._all_in(state, to_call) if to_call >= stack else Action.call()
             return Action.fold()
+
+        # For ordinary preflop raises, require actual simulated equity against
+        # each opponent's action-conditioned range before taking a passive call.
+        # Chen score remains useful for deciding whether to open/3-bet, but it is
+        # too coarse to price marginal calls accurately.
+        preflop_call_is_profitable = True
+        if facing_raise and to_call > 0:
+            ranges, range_modes = self._preflop_ranges(state, opponents, to_call, bb)
+            required, pot_layers = self._call_price(state, opponents, to_call)
+            bettor_kind = self.tracker.classify(highest_opponent.id)
+            call_margin = (
+                self.CALL_MARGIN
+                + self.DEEP_CALLOFF_EXTRA * self._deep_caution(m)
+                + 0.5 * CALL_SHIFT_BY_TYPE[bettor_kind]
+            )
+            call_margin = max(-0.02, call_margin)
+            preflop_equity = self._equity(
+                me.hole_cards, [], len(opponents), ranges,
+                [required + call_margin], range_modes, pot_layers,
+            )
+            preflop_call_is_profitable = preflop_equity >= required + call_margin
 
         # Everything else: Chen score adjusted for position, table size and opponent aggression
         position_bonus = (position - 0.5) * self.POSITION_WEIGHT
         crowd_adjustment = max(-2.0, min(1.0, (3 - n_opponents) * 0.5))
         score = chen + position_bonus + crowd_adjustment + self.AGGRESSION_LOOSENING * level
         score += self.URGENCY_SCORE_BONUS * urgency  # Blinds are eating our stack: play more hands
+        if facing_raise:
+            # Who raised and how big matters: a frequent raiser's range is wide, a big raise is a strong one
+            opener = self._bettor(opponents, preflop=True)
+            score += self.RAISER_PFR_WEIGHT * (self.tracker.pfr(opener.id) - self.tracker.PRIOR_PFR)
+            score -= self.RAISER_SIZE_PENALTY * max(0.0, to_call / bb - 3.0)
 
         max_call = bb * max(0.0, score - self.CALL_BASE_SCORE)
-        facing_raise = to_call > bb
-
         wants_to_raise = (
             score >= self.RAISE_MIN_SCORE
             and to_call <= max_call
@@ -1248,7 +1815,7 @@ class PokerBot:
             return self._raise(state, size, to_call)
 
         # Steal: nobody has entered the pot, we're in late position, so raise with a wider range
-        if self._can_steal(opponents, to_call, bb, position, chen):
+        if self._can_steal(opponents, to_call, bb, position, chen, facing_raise=facing_raise):
             boost = 1 + self.URGENCY_STEAL_BONUS * urgency + (self.BIG_STACK_STEAL_BONUS if self._covers_all(state, opponents) else 0.0)
             frequency = min(self.BLUFF_MAX_FREQ, self.STEAL_BASE_FREQ * boost * self._fold_equity_ratio(opponents, preflop=True))
             if self._rng.random() < frequency:
@@ -1258,13 +1825,16 @@ class PokerBot:
         if to_call == 0:
             return Action.check()
 
-        if to_call <= max_call:
+        if to_call <= max_call and preflop_call_is_profitable:
             return Action.call()
 
         return Action.fold()
 
-    def _can_steal(self, opponents: list[Player], to_call: int, bb: int, position: float, chen: int) -> bool:
-        if to_call > bb or position < self.STEAL_MIN_POSITION or chen < self.STEAL_MIN_CHEN:
+    def _can_steal(
+        self, opponents: list[Player], to_call: int, bb: int,
+        position: float, chen: int, facing_raise: bool = False,
+    ) -> bool:
+        if facing_raise or to_call > bb or position < self.STEAL_MIN_POSITION or chen < self.STEAL_MIN_CHEN:
             return False
 
         if self._any_station(opponents):
@@ -1277,16 +1847,16 @@ class PokerBot:
     def _push_fold(self, state: GameState, chen: int, position: float, opponents: list[Player], to_call: int, bb: int, m: float) -> Action:
         me = state.my_player
         stack = me.chips_in_stack
-        pot = max(state.chips_in_pot, 1)
 
-        if to_call > bb:
+        facing_raise = any(p.chips_bet > bb for p in opponents)
+        if facing_raise:
             # Someone raised or shoved: call off only if we have the equity against their range
-            bettor = self._bettor(opponents)
             size_ratio = min(1.0, to_call / (bb * 10))
-            ranges = self._preflop_ranges(state, opponents, to_call, bb)
-            required = to_call / (pot + to_call)
+            ranges, range_modes = self._preflop_ranges(state, opponents, to_call, bb)
+            required, pot_layers = self._call_price(state, opponents, to_call)
             margin = self.CALL_MARGIN + (self.LEADER_CALL_EXTRA if self._covers_all(state, opponents) else 0.0)
-            equity = self._equity(me.hole_cards, [], len(opponents), ranges, [required + margin])
+            equity = self._equity(me.hole_cards, [], len(opponents), ranges,
+                                  [required + margin], range_modes, pot_layers)
 
             if equity >= required + margin:
                 return self._all_in(state, to_call)
@@ -1330,20 +1900,36 @@ class PokerBot:
         opponents = self._opponents(state)
 
         if not opponents:
-            return Action.check() if to_call == 0 else Action.call()
+            return Action.check()
 
         board = list(state.community_cards)
         hole = list(me.hole_cards)
-        pot = max(state.chips_in_pot, 1)
+        current_layers = self._side_pot_layers(state, opponents, 0)
+        pot = sum(amount for amount, _ in current_layers) if current_layers else _pot_total(state)
         position = self._position_factor(state)
+        board_wetness, board_highness = self._board_texture(board)
 
         aggression = self._aggression_level(opponents, to_call)
         fight_back = max(self._bully_level(opponents, to_call), 0.5 * aggression)
         station = self._any_station(opponents)
         fold_ratio = self._fold_equity_ratio(opponents)
+        # If an opponent called one of our earlier streets and remains in the
+        # hand, lower our expectation that they will fold to another barrel.
+        fold_ratio *= self._postflop_continuation_factor(opponents)
 
-        bet_ratio = min(1.0, to_call / max(1, pot - to_call)) if to_call > 0 else 0.0
-        required = to_call / (pot + to_call) if to_call > 0 else 0.0
+        call_layers = None
+        if to_call > 0:
+            required, call_layers = self._call_price(state, opponents, to_call)
+            contestable_after_call = (
+                sum(amount for amount, _ in call_layers)
+                if call_layers else _contestable_pot_after_call(state, to_call)
+            )
+        else:
+            required = 0.0
+            contestable_after_call = pot
+        # Estimate bet size relative to the pot before the opponent's incremental bet.
+        pot_before_bet = max(1, contestable_after_call - 2 * to_call) if to_call > 0 else pot
+        bet_ratio = min(1.0, to_call / pot_before_bet) if to_call > 0 else 0.0
 
         raise_threshold = self.RAISE_EQUITY - self.FIGHT_BACK_RAISE_DISCOUNT * fight_back
         value_threshold = self.VALUE_BET_EQUITY - self.FIGHT_BACK_BET_DISCOUNT * fight_back
@@ -1358,14 +1944,25 @@ class PokerBot:
         call_threshold += self.DEEP_CALL_EXTRA * caution
         raise_threshold += self.DEEP_RAISE_EXTRA * caution
         if to_call > 0:
-            call_threshold += CALL_SHIFT_BY_TYPE[self.tracker.classify(self._bettor(opponents).id)]
+            call_bettor = self._bettor(opponents, board_size=len(board), preflop=False)
+            call_threshold += CALL_SHIFT_BY_TYPE[self.tracker.classify(call_bettor.id)]
 
         # Equity against the range their bet implies (any hand if nobody has bet)
         ranges = self._opponent_ranges(opponents, to_call, bet_ratio)
+        range_modes = self._baseline_range_modes(state, opponents, postflop=True)
         thresholds = [raise_threshold, value_threshold] + ([call_threshold] if to_call > 0 else [])
-        equity = self._equity(hole, board, len(opponents), ranges, thresholds)
+        equity_layers = call_layers if to_call > 0 else current_layers
+        equity = self._equity(hole, board, len(opponents), ranges, thresholds,
+                              range_modes, equity_layers)
         equity += (position - 0.5) * self.POSITION_EQUITY_WEIGHT  # Acting last is worth a little
         self._decent_hand = equity >= self.DECENT_HAND_EQUITY
+
+        # All remaining opponents are already all-in: no one can call a new
+        # bet or raise. If free, take the showdown; otherwise price only the call.
+        if not any(p.chips_in_stack > 0 for p in opponents):
+            if to_call <= 0:
+                return Action.check()
+            return Action.call() if equity >= call_threshold else Action.fold()
 
         # Pot committed: no more folding on a whim, but only shove with a hand that deserves it
         committed_shove = self.SHORT_COMMITTED_SHOVE_EQUITY if m <= self.SHORT_COMMIT_M else self.COMMITTED_SHOVE_EQUITY
@@ -1378,8 +1975,18 @@ class PokerBot:
 
         outs = count_outs(hole, board)
 
+        # When checked to, compare check against a small menu of bet sizes.
+        # This local-best-response approximation can find profitable thin value
+        # bets and bluffs without adding another Monte Carlo pass.
+        if to_call == 0:
+            lbr_action = self._lbr_bet_action(
+                state, opponents, equity, pot, range_modes=range_modes,
+            )
+            if lbr_action is not None:
+                return lbr_action
+
         if to_call > 0:
-            pot_after_call = pot + to_call
+            pot_after_call = contestable_after_call
 
             if equity >= raise_threshold:
                 fraction = self._bet_fraction(equity, fight_back)
@@ -1403,9 +2010,18 @@ class PokerBot:
 
             return Action.fold()
 
-        # Checked to us: value bet strong hands
+        # Checked to us: value bet strong hands. Size up against callers and
+        # coordinated boards, where denying draws has extra value; use smaller
+        # bets on dry boards to keep dominated hands in.
         if equity >= value_threshold:
-            return self._sized_raise(state, self._bet_fraction(equity, fight_back), to_call, pot)
+            station_weight = sum(
+                self.tracker.classify(p.id) == STATION for p in opponents
+            ) / max(1, len(opponents))
+            fraction = self._bet_fraction(equity, fight_back)
+            fraction += self.STATION_VALUE_SIZE_BONUS * station_weight
+            fraction *= 0.90 + self.WET_BOARD_VALUE_SIZE_BONUS * board_wetness
+            fraction = max(0.25, min(1.50, fraction))
+            return self._sized_raise(state, fraction, to_call, pot)
 
         # Everyone left gives up to bets: just bet, whatever we hold
         if not station and len(opponents) <= 2 and self._all_fold_prone(opponents):
@@ -1415,7 +2031,9 @@ class PokerBot:
         if not station:
             # Continuation bet after raising preflop, mostly against few opponents
             if self._board_size == 3 and self._was_aggressor and len(opponents) <= 2:
-                if self._rng.random() < min(self.BLUFF_MAX_FREQ, self.CBET_BASE_FREQ * (1 + 0.5 * urgency) * fold_ratio):
+                texture_factor = max(0.60, min(1.25, 1.0 + 0.18 * board_highness - 0.45 * board_wetness))
+                cbet_frequency = self.CBET_BASE_FREQ * (1 + 0.5 * urgency) * fold_ratio * texture_factor
+                if self._rng.random() < min(self.BLUFF_MAX_FREQ, cbet_frequency):
                     return self._sized_raise(state, self.CBET_FRACTION, to_call, pot, bluff=True)
 
             # Short on chips: a hand with some life bets to win the pot now rather than checking it away
@@ -1430,12 +2048,142 @@ class PokerBot:
 
         return Action.check()
 
+    @staticmethod
+    def _board_texture(board: list[Card]) -> tuple[float, float]:
+        """Return (wetness, high-card advantage) on a 0..1 scale.
+
+        Wetness rises with flush draws and connected ranks. High-card
+        advantage measures how much the board favours a preflop raiser's range.
+        """
+        if not board:
+            return 0.0, 0.0
+        ranks = [_RANK_VALUE[c.rank] for c in board]
+        unique = set(ranks)
+        suit_max = max(Counter(c.suit for c in board).values(), default=0)
+        suit_wet = 0.0 if suit_max <= 1 else (0.22 if suit_max == 2 else (0.58 if suit_max == 3 else 0.80))
+
+        # Largest concentration of distinct ranks inside any five-rank window.
+        connected = max(
+            (sum(1 for r in unique if low <= r <= low + 4) for low in range(2, 11)),
+            default=0,
+        )
+        straight_wet = max(0.0, min(1.0, (connected - 2) / 3.0))
+        paired = len(ranks) - len(unique)
+        paired_adjustment = -0.10 * min(2, paired)
+        wetness = max(0.0, min(1.0, 0.58 * suit_wet + 0.42 * straight_wet + paired_adjustment))
+
+        high_cards = sum(1 for r in unique if r >= 12)  # Q/K/A
+        highness = max(0.0, min(1.0, high_cards / 2.0))
+        return wetness, highness
+
     def _bet_fraction(self, equity: float, fight_back: float) -> float:
         """How much of the pot to bet: bigger for stronger hands, bigger again when bullied."""
         strength = max(0.0, min(1.0, (equity - 0.5) / 0.5))
         fraction = self.MIN_BET_FRACTION + (self.MAX_BET_FRACTION - self.MIN_BET_FRACTION) * strength
         fraction += self.FIGHT_BACK_SIZE_BONUS * fight_back
         return min(fraction, self.MAX_BET_FRACTION_BULLIED)
+
+    def _lbr_bet_action(
+        self, state: GameState, opponents: list[Player], equity: float, pot: int,
+        range_modes: list[str] | None = None,
+    ) -> Action | None:
+        """Choose a checked-to bet using a lightweight Local-Best-Response EV model.
+
+        For a small set of pot fractions, estimate (a) the probability everyone
+        folds from the opponent tracker and (b) the equity we retain when called.
+        The latter is discounted because a caller's range is stronger than their
+        range before facing the bet. This is deliberately a one-street heuristic,
+        not a substitute for a solved postflop game tree.
+
+        Side-pot/all-in cases are excluded: their response trees need separate
+        action-conditioned pot-layer calculations.
+        """
+        if not self.USE_LBR_BET_SELECTION or not opponents or pot <= 0:
+            return None
+        me = state.my_player
+        stack = max(0, int(me.chips_in_stack))
+        if stack <= 0:
+            return None
+
+        modes = list(range_modes or [])
+        modes += [""] * (len(opponents) - len(modes))
+        min_bet = max(1, int(getattr(state, "min_raise", 0) or 0), self._big_blind(state))
+        check_ev = float(equity) * pot  # Checking realises showdown equity without investing more.
+        candidate_evs: list[tuple[float, int]] = []
+        best_ev = check_ev
+        considered = 0
+
+        for fraction in self.LBR_BET_FRACTIONS:
+            amount = max(min_bet, int(pot * fraction))
+            if amount <= 0 or amount >= stack:
+                continue
+            if amount > self.LBR_MAX_STACK_FRACTION * stack:
+                continue
+            # If any opponent cannot cover the bet, an all-in response creates
+            # a different side-pot tree; leave that spot to the normal logic.
+            if any(max(0, int(p.chips_in_stack)) < amount for p in opponents):
+                continue
+            considered += 1
+
+            fold_probs = []
+            call_penalties = []
+            call_weights = []
+            for i, player in enumerate(opponents):
+                kind = self.tracker.classify(player.id)
+                prior = FOLD_PRIOR_BY_TYPE[kind]
+                if (len(state.community_cards) == 3 and modes[i] == "basic_weak"):
+                    prior = max(prior, self.BASELINE_FOLD_TO_FLOP_BET)
+                base_fold = self.tracker.fold_prob(player.id, preflop=False, prior=prior)
+                prior_continues = [
+                    s for s in self.tracker.continued_vs_our_bet(player.id)
+                    if s in (3, 4) and s < self._board_size
+                ]
+                if prior_continues:
+                    continue_factor = self._postflop_continuation_factor([player])
+                    base_fold *= continue_factor
+                size_adjustment = self.LBR_SIZE_FOLD_SLOPE * math.log2(max(0.25, fraction) / 0.50)
+                fold_prob = max(0.02, min(0.96, base_fold + size_adjustment))
+                if kind == STATION:
+                    fold_prob = min(fold_prob, 0.38)
+                fold_probs.append(fold_prob)
+                call_prob = 1.0 - fold_prob
+                call_weights.append(call_prob)
+                call_penalties.append(self.LBR_CALL_RANGE_PENALTY[kind] * call_prob)
+
+            all_fold = math.prod(fold_probs)
+            any_call = 1.0 - all_fold
+            if any_call <= 1e-9:
+                called_equity = equity
+                callers_if_called = 0.0
+            else:
+                weighted_penalty = sum(call_penalties) / max(1e-9, sum(call_weights))
+                called_equity = max(0.01, min(0.99, equity - weighted_penalty))
+                callers_if_called = sum(call_weights) / any_call
+
+            # If called, our bet and the expected matching contributions enter
+            # the pot. The cost of our bet is paid once, irrespective of callers.
+            called_pot = pot + amount * (1.0 + callers_if_called)
+            ev = all_fold * pot + any_call * (called_equity * called_pot - amount)
+            candidate_evs.append((ev, amount))
+            best_ev = max(best_ev, ev)
+
+        if not candidate_evs or best_ev - check_ev < self.LBR_MIN_EV_EDGE * pot:
+            return None
+
+        # Do not become perfectly predictable in bet sizing: use a softmax over
+        # near-equivalent candidates, strongly favouring the highest estimated EV.
+        near_best = [item for item in candidate_evs if item[0] >= best_ev - self.LBR_MIX_GAP * pot]
+        temperature = max(1e-6, self.LBR_MIX_TEMPERATURE * pot)
+        weights = [math.exp(max(-30.0, (ev - best_ev) / temperature)) for ev, _ in near_best]
+        total_weight = sum(weights)
+        pick = self._rng.random() * total_weight
+        chosen_amount = near_best[-1][1]
+        for (ev, amount), weight in zip(near_best, weights):
+            pick -= weight
+            if pick <= 0:
+                chosen_amount = amount
+                break
+        return self._raise_action(int(chosen_amount))
 
     def _sized_raise(self, state: GameState, fraction: float, to_call: int, pot: int, bluff: bool = False) -> Action:
         """Raises `fraction` of the pot (randomised a little). Bluffs never risk much of our stack."""
@@ -1468,16 +2216,170 @@ class PokerBot:
 
     # ------------------------------------------------------------------ helpers
 
-    def _equity(self, hole, board, n_opponents: int, ranges: list[float], thresholds: list[float]) -> float:
-        """Monte Carlo equity, with extra samples when the result is close to a decision threshold."""
-        equity = estimate_equity(hole, board, n_opponents, self.EQUITY_SAMPLES, self._rng, ranges)
+    def _side_pot_layers(
+        self, state: GameState, opponents: list[Player], call_cost: int = 0,
+    ) -> list[tuple[float, tuple[int, ...]]] | None:
+        """Build the pots hero can win, using cumulative chips committed this hand.
 
-        if any(abs(equity - t) < self.EQUITY_UNCERTAIN_BAND for t in thresholds):
-            extra = estimate_equity(hole, board, n_opponents, self.EXTRA_SAMPLES, self._rng, ranges)
-            total = self.EQUITY_SAMPLES + self.EXTRA_SAMPLES
-            equity = (equity * self.EQUITY_SAMPLES + extra * self.EXTRA_SAMPLES) / total
+        Player stacks let us estimate total contribution across streets:
+        starting_stack - current_stack. Folded players still contribute to pot
+        amounts, but are never eligible to win. Each returned layer is
+        (amount, eligible opponent indices); hero is implicitly eligible.
 
-        return equity
+        If contribution history is unavailable, return None and retain the
+        conservative single-pot equity model instead of inventing side pots.
+        """
+        if not opponents or self._start_chips <= 0:
+            return None
+
+        table = _state_players(state)
+        me = state.my_player
+        hero_table_index = next((i for i, p in enumerate(table) if self._is_me(p, me)), None)
+        if hero_table_index is None:
+            return None
+
+        opp_index: dict[tuple[str, int], int] = {}
+        for i, player in enumerate(opponents):
+            key = ("pid", int(player.id)) if player.id is not None else ("obj", id(player))
+            opp_index[key] = i
+
+        contributions: list[float] = []
+        for player in table:
+            bet = max(0, int(getattr(player, "chips_bet", 0) or 0))
+            if self._is_me(player, me):
+                start_stack = self._start_chips
+            else:
+                start_stack = self.tracker.starting_stack(player.id) if player.id is not None else 0
+
+            if start_stack > 0:
+                committed = max(float(bet), float(start_stack - max(0, int(player.chips_in_stack))))
+            else:
+                # With no stable id we only know this street's contribution;
+                # on later streets that is not enough to safely infer side pots.
+                if state.community_cards:
+                    return None
+                committed = float(bet)
+            contributions.append(max(0.0, committed))
+
+        current_pot = float(_pot_total(state))
+        known = sum(contributions)
+        if known > current_pot and known > 0:
+            # Protect against an engine convention mismatch or an opponent first
+            # observed after the hand started. The pot itself is authoritative.
+            scale = current_pot / known
+            contributions = [value * scale for value in contributions]
+
+        contributions[hero_table_index] += max(0, min(int(call_cost), int(me.chips_in_stack)))
+        target_pot = current_pot + max(0, min(int(call_cost), int(me.chips_in_stack)))
+        extra_pot = max(0.0, target_pot - sum(contributions))
+
+        active_indices: list[int] = []
+        for player in table:
+            if self._is_me(player, me) or player.has_folded:
+                continue
+            key = ("pid", int(player.id)) if player.id is not None else ("obj", id(player))
+            if key in opp_index:
+                active_indices.append(opp_index[key])
+
+        layers: list[tuple[float, tuple[int, ...]]] = []
+        levels = sorted({value for value in contributions if value > 0})
+        previous = 0.0
+        for level in levels:
+            contributors = [i for i, value in enumerate(contributions) if value + 1e-9 >= level]
+            amount = (level - previous) * len(contributors)
+            hero_eligible = contributions[hero_table_index] + 1e-9 >= level
+            eligible = []
+            if hero_eligible:
+                for player in table:
+                    if self._is_me(player, me) or player.has_folded:
+                        continue
+                    key = ("pid", int(player.id)) if player.id is not None else ("obj", id(player))
+                    idx = opp_index.get(key)
+                    table_idx = next((j for j, candidate in enumerate(table) if candidate is player), None)
+                    if idx is not None and table_idx is not None and contributions[table_idx] + 1e-9 >= level:
+                        eligible.append(idx)
+            # A layer with no live opponent is an uncalled return, not a pot
+            # hero can win from someone else.
+            if amount > 0 and eligible:
+                layers.append((amount, tuple(sorted(set(eligible)))))
+            previous = level
+
+        # Antes, dead chips, or contributions from players first seen late in a
+        # hand may not be attributable. Treat that residual as main-pot money
+        # contested by every remaining player.
+        if extra_pot > 0 and active_indices:
+            layers.insert(0, (extra_pot, tuple(sorted(set(active_indices)))))
+
+        # Merge layers with identical eligibility to reduce per-sample work.
+        merged: dict[tuple[int, ...], float] = {}
+        for amount, eligible in layers:
+            merged[eligible] = merged.get(eligible, 0.0) + amount
+        result = [(amount, eligible) for eligible, amount in merged.items() if amount > 0]
+        return result or None
+
+    def _call_price(
+        self, state: GameState, opponents: list[Player], call_cost: int,
+    ) -> tuple[float, list[tuple[float, tuple[int, ...]]] | None]:
+        """Return break-even equity and the matching side-pot model for a call."""
+        layers = self._side_pot_layers(state, opponents, call_cost)
+        if layers:
+            contestable = sum(amount for amount, _ in layers)
+            if contestable > 0:
+                return min(1.0, max(0.0, call_cost / contestable)), layers
+        return _pot_odds(state, call_cost), None
+
+    def _equity(
+        self, hole, board, n_opponents: int, ranges: list[float], thresholds: list[float],
+        range_modes: list[str] | None = None,
+        pot_layers: list[tuple[float, tuple[int, ...]]] | None = None,
+    ) -> float:
+        """Monte Carlo equity with adaptive extra samples near decision boundaries."""
+        first, first_n = estimate_equity(
+            hole, board, n_opponents, self.EQUITY_SAMPLES, self._rng, ranges,
+            opponent_range_modes=range_modes, return_samples=True, pot_layers=pot_layers,
+        )
+        if first_n <= 0:
+            return first
+        if any(abs(first - threshold) < self.EQUITY_UNCERTAIN_BAND for threshold in thresholds):
+            extra, extra_n = estimate_equity(
+                hole, board, n_opponents, self.EXTRA_SAMPLES, self._rng, ranges,
+                opponent_range_modes=range_modes, return_samples=True, pot_layers=pot_layers,
+            )
+            if extra_n > 0:
+                return (first * first_n + extra * extra_n) / (first_n + extra_n)
+        return first
+
+    def _baseline_range_modes(self, state: GameState, opponents: list[Player], postflop: bool) -> list[str]:
+        """Recognise the supplied shove/fold baseline's exact conditional ranges."""
+        bb = self._big_blind(state)
+        modes = [""] * len(opponents)
+        for i, player in enumerate(opponents):
+            pid = player.id
+            role = self.tracker.preflop_role(pid)
+            kind = self.tracker.classify(pid)
+            stats = self.tracker.stats(pid)
+            start = self.tracker.starting_stack(pid) or (player.chips_in_stack + player.chips_bet)
+            start_bb = start / max(1, bb)
+            has_nonallin_raises = stats.get("raise_n", 0) > 0
+
+            if role == "shover":
+                if start_bb < self.BASELINE_DEEP_BB:
+                    if self.EXPLOIT_BASELINE_SHORT_ANY_TWO and kind in (UNKNOWN, TIGHT_SHOVER, SHOVER):
+                        modes[i] = "random"
+                elif (self.EXPLOIT_BASELINE_DEEP_TOP_THREE and not has_nonallin_raises
+                      and kind in (TIGHT_SHOVER, NIT, FOLDER)
+                    and self.tracker.hands_seen(pid) >= 3):
+                    modes[i] = "basic_strong"
+                continue
+
+            if postflop and role is None and player.blind is Blind.BIG and start_bb > self.BASELINE_DEEP_BB:
+                # In the supplied bot, a strong big blind shoves even when
+                # unopened. Reaching the flop after checking therefore selects
+                # the complement of its top-three starting-hand range.
+                if (not has_nonallin_raises and kind in (TIGHT_SHOVER, NIT, FOLDER)
+                        and self.tracker.hands_seen(pid) >= 3):
+                    modes[i] = "basic_weak"
+        return modes
 
     def _range_min_chen(self, player_id: int | None, size_ratio: float) -> float:
         """The weakest Chen score we assume a player holds when they bet this much."""
@@ -1492,32 +2394,142 @@ class PokerBot:
         value += RANGE_SHIFT_BY_TYPE[t.classify(player_id)]
         return max(0.0, min(self.RANGE_MAX, value))
 
-    def _opponent_ranges(self, opponents: list[Player], to_call: int, size_ratio: float) -> list[float]:
-        """Minimum Chen score per opponent: the bettor holds a stronger hand than random, the rest could hold anything."""
-        if to_call <= 0:
-            return [0.0] * len(opponents)
-
-        bettor = self._bettor(opponents)
-        minimum = self._range_min_chen(bettor.id, size_ratio)
-        return [minimum if p is bettor else 0.0 for p in opponents]
-
-    def _preflop_ranges(self, state: GameState, opponents: list[Player], to_call: int, bb: int) -> list[float]:
-        """Minimum Chen per opponent facing a big preflop bet, using how often the bettor shoves."""
-        bettor = self._bettor(opponents)
+    def _preflop_min(self, player: Player) -> float:
+        """What their preflop action says about the weakest hand they would have played that way (0 = nothing)."""
+        if self.PF_RANGE_WEIGHT <= 0:
+            return 0.0
         t = self.tracker
-        kind = t.classify(bettor.id)
-        short = bettor.chips_in_stack + bettor.chips_bet <= self.PUSH_FOLD_BB * bb
-        share = t.shove_share(bettor.id, short)
-        if kind == SHOVER:
-            share = 1.0                    # Any two cards
-        elif kind == MANIAC:
-            share = max(share, 0.5)
-        elif kind in (NIT, FOLDER) and not short:
-            share = min(share, 0.10)       # Only goes in with the goods
-        if short:
-            share = max(share, self.SHORT_SHOVE_SHARE if kind in (UNKNOWN, TIGHT_SHOVER, SHOVER) else 0.0)
-        minimum = strength_for_top_share(share)
-        return [minimum if p is bettor else 0.0 for p in opponents]
+        role = t.preflop_role(player.id)
+        if role is None or role == "shover":
+            return 0.0
+        if t.classify(player.id) in (SHOVER, MANIAC, MIN_RAISER):
+            return 0.0  # They raise or call with nearly anything, so it tells us little
+        if role == "raiser":
+            share = max(0.05, min(0.60, t.pfr(player.id) * self.PF_RAISER_SCALE))
+        else:
+            share = max(0.15, min(0.90, t.vpip(player.id) * self.PF_CALLER_SCALE))
+        return max(0.0, strength_for_top_share(share)) * self.PF_RANGE_WEIGHT
+
+    def _opponent_ranges(self, opponents: list[Player], to_call: int, size_ratio: float) -> list[float]:
+        """Action-conditioned ranges, retaining information from earlier streets."""
+        ranges = [self._preflop_min(p) for p in opponents]
+        board_size = self._board_size
+
+        # A prior-street aggressor remains more likely to hold a meaningful
+        # hand on later streets, even after the current bet has been checked to.
+        for i, player in enumerate(opponents):
+            streets = self.tracker.aggressive_streets(player.id)
+            if streets:
+                last_street = max(streets)
+                previous_size = self.tracker.bet_fraction(player.id, last_street)
+                inferred = self._range_min_chen(player.id, previous_size if previous_size is not None else 0.45)
+                ranges[i] = max(ranges[i], 0.80 * inferred)
+
+        if to_call > 0:
+            aggressors = [
+                i for i, player in enumerate(opponents)
+                if self.tracker.postflop_role(player.id, board_size) == "aggressor"
+            ]
+            if not aggressors:
+                max_bet = max((p.chips_bet for p in opponents), default=0)
+                aggressors = [i for i, p in enumerate(opponents) if p.chips_bet == max_bet]
+            for i in aggressors:
+                player = opponents[i]
+                bet_min = self._range_min_chen(player.id, size_ratio)
+                ranges[i] = max(ranges[i], bet_min)
+        return ranges
+
+    def _preflop_ranges(self, state: GameState, opponents: list[Player], to_call: int, bb: int) -> tuple[list[float], list[str]]:
+        """Estimate each opponent's preflop range, recognising exact baseline shoves."""
+        ranges = [0.0] * len(opponents)
+        modes = [""] * len(opponents)
+        if not opponents:
+            return ranges, modes
+
+        t = self.tracker
+        # Build an action-conditioned range for every opponent. This matters
+        # when two or more players enter a pot: treating every caller except the
+        # largest bettor as random materially overstates our equity.
+        for i, player in enumerate(opponents):
+            pid = player.id
+            role = t.preflop_role(pid)
+            start = t.starting_stack(pid) or (player.chips_in_stack + player.chips_bet)
+            start_bb = start / max(1, bb)
+            kind = t.classify(pid)
+            stats = t.stats(pid)
+            has_nonallin_raises = stats.get("raise_n", 0) > 0
+
+            if role == "shover":
+                if (start_bb < self.BASELINE_DEEP_BB
+                        and self.EXPLOIT_BASELINE_SHORT_ANY_TWO
+                        and kind in (UNKNOWN, TIGHT_SHOVER, SHOVER)):
+                    modes[i] = "random"
+                    continue
+                if (start_bb >= self.BASELINE_DEEP_BB
+                        and self.EXPLOIT_BASELINE_DEEP_TOP_THREE
+                        and not has_nonallin_raises
+                        and kind in (TIGHT_SHOVER, NIT, FOLDER)
+                        and t.hands_seen(pid) >= 3):
+                    modes[i] = "basic_strong"
+                    continue
+
+                short = start < self.PUSH_FOLD_BB * bb
+                share = t.shove_share(pid, short)
+                if kind == SHOVER:
+                    share = 1.0
+                elif kind == MANIAC:
+                    share = max(share, 0.50)
+                elif kind in (NIT, FOLDER) and not short:
+                    share = min(share, 0.10)
+                if short and kind in (UNKNOWN, TIGHT_SHOVER, SHOVER):
+                    share = max(share, self.SHORT_SHOVE_SHARE)
+                ranges[i] = strength_for_top_share(share)
+                continue
+
+            # A caller/limper/raiser has already selected a range by choosing
+            # to enter the pot. _preflop_min uses VPIP/PFR and player type.
+            if role in ("raiser", "limper", "caller"):
+                ranges[i] = self._preflop_min(player)
+                if role == "raiser" and kind not in (SHOVER, MANIAC, MIN_RAISER):
+                    # Large opens are stronger than small opens, even for a
+                    # player whose general PFR is fairly loose.
+                    raise_excess = max(0.0, player.chips_bet - bb)
+                    size_ratio = min(1.0, raise_excess / max(1.0, 10.0 * bb))
+                    size_range = 0.70 * self._range_min_chen(pid, size_ratio)
+                    ranges[i] = max(ranges[i], size_range)
+
+        return ranges, modes
+
+    def _postflop_continuation_factor(self, opponents: list[Player]) -> float:
+        """Discount bluff fold-equity after an opponent has already continued.
+
+        A single previous call is strong evidence against firing another pure
+        bluff. Two consecutive continues are stronger still. Stations and
+        maniacs receive smaller adjustments because continuing is normal for
+        those profiles. This only affects fold-equity estimates, not showdown
+        equity or mandatory pot-odds calls.
+        """
+        factor = 1.0
+        current_street = self._board_size
+        for player in opponents:
+            prior = [s for s in self.tracker.continued_vs_our_bet(player.id) if s in (3, 4) and s < current_street]
+            if not prior:
+                continue
+            kind = self.tracker.classify(player.id)
+            per_continue = {
+                STATION: 0.10,
+                SHOVER: 0.15,
+                MANIAC: 0.15,
+                TIGHT_SHOVER: 0.30,
+                MIN_RAISER: 0.25,
+                LIMPER: 0.25,
+                UNKNOWN: 0.30,
+                FOLDER: 0.38,
+                NIT: 0.38,
+            }.get(kind, 0.30)
+            penalty = min(0.65, per_continue * len(prior))
+            factor *= (1.0 - penalty)
+        return max(0.10, min(1.0, factor))
 
     def _fold_equity_ratio(self, opponents: list[Player], preflop: bool = False) -> float:
         """How likely they all fold to a bet, relative to what we'd assume for strangers (1 = average)."""
@@ -1525,8 +2537,25 @@ class PokerBot:
         for player in opponents:
             kind = self.tracker.classify(player.id)
             prior = FOLD_PRIOR_BY_TYPE[kind]
-            if kind == TIGHT_SHOVER and player.chips_in_stack + player.chips_bet <= self.PUSH_FOLD_BB * self._bb:
-                prior = 0.30               # Short, these shove any hand
+            role = self.tracker.preflop_role(player.id)
+            start = self.tracker.starting_stack(player.id) or (player.chips_in_stack + player.chips_bet)
+            start_bb = start / max(1, self._bb)
+            stats = self.tracker.stats(player.id)
+            if player.chips_in_stack <= 0:
+                prior = 0.0                # An all-in player cannot fold to this bet
+            elif kind == TIGHT_SHOVER and (player.chips_in_stack + player.chips_bet) <= self.PUSH_FOLD_BB * self._bb:
+                prior = 0.30               # Preserve Claude's short-stack push/fold adjustment
+            elif preflop and role is None and start_bb > self.BASELINE_DEEP_BB:
+                # An uninvested deep player that has not entered the pot is
+                # highly likely to be following the benchmark's fold/check rule.
+                if (not stats.get("raise_n", 0) and kind in (TIGHT_SHOVER, NIT, FOLDER)
+                        and self.tracker.hands_seen(player.id) >= 3):
+                    prior = 0.925
+            elif (not preflop and role is None and player.blind is Blind.BIG
+                  and start_bb > self.BASELINE_DEEP_BB and not stats.get("raise_n", 0)
+                  and kind in (TIGHT_SHOVER, NIT, FOLDER)
+                  and self.tracker.hands_seen(player.id) >= 3):
+                prior = self.BASELINE_FOLD_TO_FLOP_BET
             ratio *= self.tracker.fold_prob(player.id, preflop, prior) / self.tracker.FOLD_PRIOR
 
         return max(0.0, min(2.0, ratio))
@@ -1561,11 +2590,16 @@ class PokerBot:
                 if m0 <= m <= m1:
                     share = s0 + (s1 - s0) * (m - m0) / (m1 - m0)
                     break
-        return share * max(0.3, 1 - self.PUSH_MULTIWAY_PENALTY * max(0, n_opponents - 1))
+        return share * max(0.3, 1 - self.PUSH_MULTIWAY_PENALTY * max(0, n_opponents - 1)) * self.PUSH_SHARE_SCALE
 
     def _all_fold_prone(self, opponents: list[Player], preflop: bool = False) -> bool:
         """Every opponent still in folds to bets often enough that we can just bet."""
         if not opponents:
+            return False
+        if not preflop and any(
+            any(s in (3, 4) and s < self._board_size for s in self.tracker.continued_vs_our_bet(p.id))
+            for p in opponents
+        ):
             return False
         for player in opponents:
             kind = self.tracker.classify(player.id)
@@ -1596,12 +2630,42 @@ class PokerBot:
 
     def _opponents(self, state: GameState) -> list[Player]:
         me = state.my_player
-        return [p for p in state.players if not self._is_me(p, me) and not p.has_folded]
+        opponents: list[Player] = []
+        seen = set()
+        for player in list(getattr(state, "players", []) or []):
+            if self._is_me(player, me) or player.has_folded:
+                continue
+            key = player.id if player.id is not None else id(player)
+            if key in seen:
+                continue
+            seen.add(key)
+            opponents.append(player)
+        return opponents
 
-    @staticmethod
-    def _bettor(opponents: list[Player]) -> Player:
-        """Whoever has put in the most is the one we're facing."""
-        return max(opponents, key=lambda p: p.chips_bet)
+    def _bettor(
+        self, opponents: list[Player], board_size: int | None = None,
+        preflop: bool | None = None,
+    ) -> Player:
+        """Infer the aggressor when snapshots reveal one; otherwise use max bet.
+
+        This avoids assigning a tied call to whichever player happens to come
+        first in state.players when the original raiser can be identified.
+        """
+        if preflop is None:
+            preflop = (self._board_size == 0)
+        if preflop:
+            aggressors = [
+                p for p in opponents
+                if self.tracker.preflop_role(p.id) in ("raiser", "shover")
+            ]
+        else:
+            street = self._board_size if board_size is None else board_size
+            aggressors = [
+                p for p in opponents
+                if self.tracker.postflop_role(p.id, street) == "aggressor"
+            ]
+        candidates = aggressors or opponents
+        return max(candidates, key=lambda p: p.chips_bet)
 
     @staticmethod
     def _big_blind(state: GameState) -> int:
@@ -1609,8 +2673,20 @@ class PokerBot:
 
     @staticmethod
     def _to_call(state: GameState) -> int:
+        """Amount required to match the highest *live* contribution.
+
+        Folded players' chips remain in the pot, but a folded player's unmatched
+        bet cannot force us to put in more chips. Using their stale chips_bet here
+        can turn a cheap call into an apparent stack-off.
+        """
         me = state.my_player
-        highest_bet = max([me.chips_bet] + [p.chips_bet for p in state.players])
+        live_bets = [me.chips_bet]
+        for player in getattr(state, "players", []) or []:
+            if player is me or (me.id is not None and getattr(player, "id", None) == me.id):
+                continue
+            if not getattr(player, "has_folded", False):
+                live_bets.append(max(0, int(getattr(player, "chips_bet", 0) or 0)))
+        highest_bet = max(live_bets, default=me.chips_bet)
         return max(0, min(highest_bet - me.chips_bet, me.chips_in_stack))
 
     def _aggression_level(self, opponents: list[Player], to_call: int) -> float:
@@ -1619,7 +2695,7 @@ class PokerBot:
             return 0.0
 
         if to_call > 0:
-            aggression = self.tracker.aggression(self._bettor(opponents).id)
+            aggression = self.tracker.aggression(self._bettor(opponents, preflop=(self._board_size == 0)).id)
         else:
             aggression = max(self.tracker.aggression(p.id) for p in opponents)
 
@@ -1632,15 +2708,17 @@ class PokerBot:
             return 0.0
 
         if to_call > 0:
-            return self.tracker.bully_level(self._bettor(opponents).id)
+            return self.tracker.bully_level(self._bettor(opponents, preflop=(self._board_size == 0)).id)
 
         return max(self.tracker.bully_level(p.id) for p in opponents)
 
-    def _position_factor(self, state: GameState) -> float:
-        """0 = worst position (early seats / blinds), 1 = best (the button).
+    def _position_factor(self, state: GameState, preflop: bool = False) -> float:
+        """Approximate positional advantage for the current street.
 
-        Assumes state.players is in seating order. If the order can't be used,
-        falls back to the blind markers, and then to a neutral 0.5.
+        Assumes state.players is in seating order starting at the small blind.
+        Heads-up, the small blind/button acts first preflop but last postflop;
+        the big blind has the reverse order. In multiway pots the preflop
+        action order is UTG through button, then small blind, then big blind.
         """
         me = state.my_player
         table = list(state.players)
@@ -1650,16 +2728,24 @@ class PokerBot:
 
         if my_index is None or small_blind_index is None or len(table) < 2:
             if me.blind is Blind.SMALL:
-                return 0.2
+                return 0.2 if preflop else 0.8
             if me.blind is Blind.BIG:
-                return 0.3
+                return 1.0 if preflop else 0.3
             return 0.5
 
         n = len(table)
         offset = (my_index - small_blind_index) % n  # 0 = small blind, 1 = big blind, n-1 = button
 
         if n == 2:
+            if preflop:
+                return 0.2 if offset == 0 else 1.0
             return 0.8 if offset == 0 else 0.3
+
+        if preflop:
+            # Action order: UTG (offset 2) ... button (offset n-1),
+            # small blind (offset 0), big blind (offset 1).
+            action_index = (offset - 2) % n
+            return 0.15 + 0.85 * action_index / (n - 1)
 
         if offset == 0:
             return 0.2
@@ -1687,7 +2773,8 @@ class PokerBot:
             return Action.check() if to_call == 0 else Action.call()
 
         bb = self._big_blind(state)
-        amount = max(int(amount), 2 * bb, state.min_raise)
+        minimum = max(2 * bb, int(getattr(state, "min_raise", bb) or bb))
+        amount = max(int(amount), minimum)
         if amount >= remaining or remaining - amount < bb:
             return self._all_in(state, to_call)
 
@@ -1719,10 +2806,20 @@ for _item in os.environ.get("CLAUDE_PARAMS", "").split(","):
                 setattr(_cls, _name, type(getattr(_cls, _name))(float(_value)) if not isinstance(getattr(_cls, _name), (tuple, list, bool)) else (_value == "1"))
 
 
+_ERRORS: list[str] = []  # the first few tracebacks, so a bug shows up as a message instead of silent passive play
+
+
+def get_diagnostics() -> dict:
+    """Return in-memory hand-result diagnostics from the running bot instance."""
+    return _bot.diagnostics()
+
+
 def myAI(state: GameState) -> Action:
     try:
         return _bot.decide(state)
     except Exception:
+        if len(_ERRORS) < 5:
+            _ERRORS.append(traceback.format_exc())
         # Never lose a hand to a bug: check if it's free, otherwise fold
         me = state.my_player
         highest = max([me.chips_bet] + [p.chips_bet for p in state.players])
