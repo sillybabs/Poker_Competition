@@ -5,6 +5,7 @@ import random
 import sys
 import time
 import traceback
+from bisect import bisect_left
 from collections import Counter
 from typing import Iterable
 
@@ -499,8 +500,248 @@ def strength_for_top_share(share: float) -> float:
     """The score a hand needs to be in the best `share` of all starting hands."""
     share = max(0.0, min(1.0, share))
     if share >= 0.999:
-        return 0.0
+        # Include even the weakest starting hand when the requested range is
+        # effectively 100%; zero is not the bottom of this score scale.
+        return _CHEN_TABLE[-1]
     return _scale_at(share * len(_CHEN_TABLE) - 0.5)
+
+
+# ---------------------------------------------------------- Precomputed Nash ranges
+
+class _NashPushFoldTables:
+    """Cached, reduced chip-EV push/fold equilibrium approximation.
+
+    The table is indexed by effective stack, active players, action-order
+    position, and which active seats posted the blinds. Every live player can
+    respond to a new shove: players who limped before the shove get another
+    decision, so response order wraps around the table from the shover.
+
+    This is still a compact approximation, not a full multi-player CFR solver.
+    It uses hand-vs-random preflop equity as a fast hand-class proxy and an
+    independent-caller model. Runtime calls are checked with card-aware Monte
+    Carlo equity and the actual side-pot structure.
+    """
+
+    MIN_STACK_BIN = 1       # 0.5 BB
+    MAX_STACK_BIN = 22      # 11 BB
+    STACK_STEP = 0.5
+    MAX_PLAYERS = 6
+    ITERATIONS = 8
+    RANGE_TILT = 1.10
+    OVERCALL_PENALTY = 0.012
+
+    def __init__(self):
+        hand_classes = [
+            (float(equity), _combos(key), key)
+            for key, equity in _EQUITY_VS_RANDOM.items()
+        ]
+        self._hands = sorted(hand_classes, key=lambda item: item[0], reverse=True)
+        self._total_combos = sum(item[1] for item in self._hands)
+        self._cum_combos = []
+        self._cum_equity = []
+        count = 0
+        equity_sum = 0.0
+        for equity, combos, _key in self._hands:
+            count += combos
+            equity_sum += equity * combos
+            self._cum_combos.append(count)
+            self._cum_equity.append(equity_sum)
+        self._table: dict[tuple, tuple[float, tuple[float, ...]]] = {}
+        self._precompute_standard_seats()
+
+    def _average_top_equity(self, share: float) -> float:
+        share = max(0.0001, min(1.0, float(share)))
+        target = share * self._total_combos
+        index = bisect_left(self._cum_combos, target)
+        if index >= len(self._hands):
+            return self._cum_equity[-1] / self._total_combos
+        previous_count = self._cum_combos[index - 1] if index else 0
+        previous_sum = self._cum_equity[index - 1] if index else 0.0
+        take = target - previous_count
+        return (previous_sum + take * self._hands[index][0]) / target
+
+    def _share_above_equity(self, threshold: float) -> float:
+        if threshold <= self._hands[-1][0]:
+            return 1.0
+        if threshold > self._hands[0][0]:
+            return 0.0
+        combos = 0
+        for equity, width, _key in self._hands:
+            if equity < threshold:
+                break
+            combos += width
+        return combos / self._total_combos
+
+    def _call_share(self, shove_share: float, pot_odds: float, players_after: int) -> float:
+        opponent_strength = self._average_top_equity(shove_share)
+        required = pot_odds + self.OVERCALL_PENALTY * max(0, players_after)
+        required += self.RANGE_TILT * (opponent_strength - 0.5)
+        return max(0.001, min(0.95, self._share_above_equity(required)))
+
+    @staticmethod
+    def _normalise_blinds(blind_profile) -> tuple[float, ...]:
+        profile = tuple(round(max(0.0, float(value)) * 2) / 2 for value in blind_profile)
+        if not 2 <= len(profile) <= 6:
+            raise ValueError("Nash table requires 2-6 active players")
+        return profile
+
+    def _solve(self, stack_bb: float, blind_profile: tuple[float, ...], shover_position: int):
+        players = len(blind_profile)
+        shover_position = max(0, min(players - 1, int(shover_position)))
+
+        def posted_blind(position: int) -> float:
+            return blind_profile[position]
+
+        # Previously posted blinds are already in the pot. The shover's own
+        # blind is sunk, so it is not counted as money won relative to folding.
+        pot_dead_money = sum(blind_profile)
+        shover_posted = posted_blind(shover_position)
+        profit_dead_money = max(0.0, pot_dead_money - shover_posted)
+        shover_remaining = max(0.05, stack_bb - shover_posted)
+
+        # The response order starts immediately left of the shover and wraps
+        # around, allowing earlier limpers to call after facing the re-shove.
+        caller_order = [
+            (shover_position + offset) % players
+            for offset in range(1, players)
+        ]
+        caller_costs = {
+            p: max(0.05, stack_bb - posted_blind(p))
+            for p in caller_order
+        }
+        caller_pot_odds = {
+            p: caller_costs[p] / max(
+                0.05, pot_dead_money + shover_remaining + caller_costs[p]
+            )
+            for p in caller_order
+        }
+        caller_after = {
+            p: players - offset - 2
+            for offset, p in enumerate(caller_order)
+        }
+
+        shove_share = 0.25
+        call_shares = [0.0] * players
+        for _ in range(self.ITERATIONS):
+            for caller_position in caller_order:
+                call_shares[caller_position] = self._call_share(
+                    shove_share,
+                    caller_pot_odds[caller_position],
+                    caller_after[caller_position],
+                )
+
+            # Caller-count distribution and conditional expected contributions.
+            # This retains player-specific blind costs without enumerating all
+            # 2^N caller subsets for every one of the 1,326 starting combos.
+            caller_probs = [call_shares[p] for p in caller_order]
+            distribution = [1.0]
+            for probability in caller_probs:
+                next_distribution = [0.0] * (len(distribution) + 1)
+                for count, mass in enumerate(distribution):
+                    next_distribution[count] += mass * (1.0 - probability)
+                    next_distribution[count + 1] += mass * probability
+                distribution = next_distribution
+
+            contribution_moment = [0.0] * len(distribution)
+            range_share_moment = [0.0] * len(distribution)
+            for i, caller_position in enumerate(caller_order):
+                probability = caller_probs[i]
+                without_i = [1.0]
+                for j, other_probability in enumerate(caller_probs):
+                    if i == j:
+                        continue
+                    next_without = [0.0] * (len(without_i) + 1)
+                    for count, mass in enumerate(without_i):
+                        next_without[count] += mass * (1.0 - other_probability)
+                        next_without[count + 1] += mass * other_probability
+                    without_i = next_without
+                for caller_count in range(1, len(distribution)):
+                    mass = probability * without_i[caller_count - 1]
+                    contribution_moment[caller_count] += mass * caller_costs[caller_position]
+                    range_share_moment[caller_count] += mass * call_shares[caller_position]
+
+            conditional_contribution = [0.0] * len(distribution)
+            conditional_range_share = [0.0] * len(distribution)
+            for caller_count in range(1, len(distribution)):
+                mass = distribution[caller_count]
+                if mass > 1e-12:
+                    conditional_contribution[caller_count] = contribution_moment[caller_count] / mass
+                    conditional_range_share[caller_count] = (
+                        range_share_moment[caller_count] / (mass * caller_count)
+                    )
+
+            new_shove_combos = 0
+            for hand_equity, width, _key in self._hands:
+                ev = distribution[0] * profit_dead_money
+                for caller_count in range(1, len(distribution)):
+                    mass = distribution[caller_count]
+                    if mass <= 1e-12:
+                        continue
+                    caller_strength = self._average_top_equity(conditional_range_share[caller_count])
+                    range_shift = self.RANGE_TILT * (caller_strength - 0.5)
+                    equity_when_called = max(0.01, min(0.99, hand_equity - range_shift))
+                    multiway_equity = equity_when_called ** (1.0 + 0.70 * (caller_count - 1))
+                    opponent_money = profit_dead_money + conditional_contribution[caller_count]
+                    outcome_ev = (
+                        multiway_equity * opponent_money
+                        - (1.0 - multiway_equity) * shover_remaining
+                    )
+                    ev += mass * outcome_ev
+                if ev > 0.0:
+                    new_shove_combos += width
+
+            new_shove_share = new_shove_combos / self._total_combos
+            shove_share = 0.35 * shove_share + 0.65 * new_shove_share
+
+        for caller_position in caller_order:
+            call_shares[caller_position] = self._call_share(
+                shove_share,
+                caller_pot_odds[caller_position],
+                caller_after[caller_position],
+            )
+        return max(0.0, min(1.0, shove_share)), tuple(call_shares)
+
+    def _key(self, stack_bb: float, blind_profile, shover_position: int):
+        profile = self._normalise_blinds(blind_profile)
+        stack_bin = int(round(max(0.5, min(11.0, float(stack_bb)) / self.STACK_STEP)))
+        stack_bin = max(self.MIN_STACK_BIN, min(self.MAX_STACK_BIN, stack_bin))
+        position = max(0, min(len(profile) - 1, int(shover_position)))
+        return stack_bin, profile, position
+
+    def _get(self, stack_bb: float, blind_profile, shover_position: int):
+        key = self._key(stack_bb, blind_profile, shover_position)
+        cached = self._table.get(key)
+        if cached is None:
+            stack_bin, profile, position = key
+            cached = self._solve(stack_bin * self.STACK_STEP, profile, position)
+            self._table[key] = cached
+        return cached
+
+    def _precompute_standard_seats(self) -> None:
+        for stack_bin in range(self.MIN_STACK_BIN, self.MAX_STACK_BIN + 1):
+            stack_bb = stack_bin * self.STACK_STEP
+            for players in range(2, self.MAX_PLAYERS + 1):
+                profile = tuple(
+                    0.5 if p == players - 2 else (1.0 if p == players - 1 else 0.0)
+                    for p in range(players)
+                )
+                for shover_position in range(players):
+                    key = (stack_bin, profile, shover_position)
+                    self._table[key] = self._solve(stack_bb, profile, shover_position)
+
+    def push_share(self, stack_bb: float, blind_profile, shover_position: int) -> float:
+        return self._get(stack_bb, blind_profile, shover_position)[0]
+
+    def call_share(
+        self, stack_bb: float, blind_profile, shover_position: int, caller_position: int,
+    ) -> float:
+        shares = self._get(stack_bb, blind_profile, shover_position)[1]
+        caller_position = max(0, min(len(shares) - 1, int(caller_position)))
+        return shares[caller_position]
+
+
+# The grid is built once at module load; decisions are table lookups, not solves.
+_NASH_PUSH_FOLD = _NashPushFoldTables()
 
 
 # --------------------------------------------------------------- Opponent tracking
@@ -563,7 +804,11 @@ def _smooth(successes: float, trials: float, prior: float, weight: float) -> flo
 class _HandNotes:
     """What we've inferred about one player during the current hand."""
 
-    __slots__ = ("vpip", "pfr", "aggr_streets", "call_streets", "continued_streets", "shove", "limp", "raise_bb", "bet_fracs", "start_stack")
+    __slots__ = (
+        "vpip", "pfr", "aggr_streets", "call_streets", "continued_streets",
+        "shove", "limp", "raise_bb", "bet_fracs", "start_stack",
+        "preflop_raised", "preflop_called", "postflop_raised", "postflop_called",
+    )
 
     def __init__(self):
         self.vpip = False
@@ -578,6 +823,10 @@ class _HandNotes:
         self.raise_bb = 0.0                  # Size of their raise before the flop, in big blinds
         self.bet_fracs: dict[int, float] = {}  # Street -> size of their bet as a share of the pot
         self.start_stack = 0
+        self.preflop_raised = False
+        self.preflop_called = False
+        self.postflop_raised: set[int] = set()
+        self.postflop_called: set[int] = set()
 
 
 class OpponentTracker:
@@ -652,6 +901,9 @@ class OpponentTracker:
         # id -> [faced, folded, raised back] for our bets, before the flop (0) and after it (1)
         self._reaction: dict[int, list[list[int]]] = {}
         self._hand_bb = 0
+        self._last_observed_bets: dict[int, int] = {}
+        self._last_observed_board_size: int | None = None
+        self._last_observed_table_max = 0
 
     def observe(self, players: list[Player], board_size: int = 0, big_blind: int = 0, actions: bool = True, pot: int = 0) -> None:
         """Call on every game state of the current hand."""
@@ -661,6 +913,8 @@ class OpponentTracker:
         # the pot and can identify the original raiser after folding to a re-raise.
         table_max = max((p.chips_bet for p in players), default=0)
         leaders = sum(1 for p in players if p.chips_bet == table_max)
+        if actions:
+            self._observe_action_changes(players, board_size, big_blind, table_max)
 
         for player in players:
             if player.id is None:
@@ -693,7 +947,7 @@ class OpponentTracker:
                 # threshold mislabeled many large but non-all-in opens as shoves,
                 # producing far too-tight ranges when facing them later.
                 near_all_in = player.chips_in_stack <= max(1, int(0.01 * start)) if start > 0 else player.chips_in_stack <= 0
-                if bet > 0 and near_all_in:
+                if bet > 0 and near_all_in and (notes.preflop_raised or notes.pfr or sole_leader):
                     notes.shove = True
                 if bet > big_blind:
                     notes.vpip = True
@@ -751,6 +1005,72 @@ class OpponentTracker:
 
         self._current.clear()
         self._notes.clear()
+        self._last_observed_bets.clear()
+        self._last_observed_board_size = None
+        self._last_observed_table_max = 0
+
+    def _observe_action_changes(
+        self, players: list[Player], board_size: int, big_blind: int, table_max: int,
+    ) -> None:
+        """Infer raises and calls from successive game-state snapshots.
+
+        The first snapshot on a street is a baseline. A later unique new high
+        contribution is treated as aggression; other increases are calls.
+        Ambiguous batches are handled conservatively.
+        """
+        current = {p.id: p.chips_bet for p in players if p.id is not None}
+        if self._last_observed_board_size != board_size or not self._last_observed_bets:
+            self._last_observed_bets = current
+            self._last_observed_board_size = board_size
+            self._last_observed_table_max = table_max
+            return
+
+        previous_max = self._last_observed_table_max
+        changed = []
+        for player in players:
+            if player.id is None:
+                continue
+            previous = self._last_observed_bets.get(player.id, player.chips_bet)
+            if player.chips_bet > previous:
+                changed.append(player)
+
+        aggressor_id = None
+        if len(changed) == 1:
+            only = changed[0]
+            if only.chips_bet > previous_max:
+                aggressor_id = only.id
+        elif len(changed) > 1:
+            new_leaders = [
+                p for p in changed
+                if p.chips_bet == table_max and p.chips_bet > previous_max
+            ]
+            if len(new_leaders) == 1:
+                aggressor_id = new_leaders[0].id
+
+        for player in changed:
+            player_id = player.id
+            notes = self._notes.setdefault(player_id, _HandNotes())
+            is_aggression = player_id == aggressor_id
+            if board_size == 0:
+                if is_aggression:
+                    notes.preflop_raised = True
+                    notes.pfr = True
+                    notes.vpip = True
+                else:
+                    notes.preflop_called = True
+                    notes.vpip = True
+                    if big_blind > 0 and player.chips_bet == big_blind and player.blind is not Blind.BIG:
+                        notes.limp = True
+            else:
+                if is_aggression:
+                    notes.postflop_raised.add(board_size)
+                    notes.aggr_streets.add(board_size)
+                else:
+                    notes.postflop_called.add(board_size)
+                    notes.call_streets.add(board_size)
+
+        self._last_observed_bets = current
+        self._last_observed_table_max = max(previous_max, table_max)
 
     # ------------------------------------------------------------------ stats
 
@@ -771,13 +1091,13 @@ class OpponentTracker:
         notes = self._notes.get(player_id) if player_id is not None else None
         if notes is None:
             return None
-        if notes.shove:
+        if notes.shove and (notes.preflop_raised or notes.pfr):
             return "shover"
-        if notes.pfr:
+        if notes.preflop_raised or notes.pfr:
             return "raiser"
         if notes.limp:
             return "limper"
-        if notes.vpip:
+        if notes.preflop_called or notes.vpip:
             return "caller"
         return None
 
@@ -1153,52 +1473,44 @@ def _pot_odds(state: GameState, call_cost: int) -> float:
 
 class PokerBot:
     # Premium hands: a Chen score above this commits us all the way (AA = 20, KK = 16)
-    PREMIUM_SCORE = 13.733
+    PREMIUM_SCORE = 13.9
     # Against the most aggressive opponents the bar drops by this much (QQ = 14 then qualifies)
-    MAX_PREMIUM_DROP = 4.114
+    MAX_PREMIUM_DROP = 4.311
     # Over a raise, premiums re-raise to ~3x, unless that would commit this share of our stack
-    PREMIUM_SHOVE_FRACTION = 0.225
+    PREMIUM_SHOVE_FRACTION = 0.295
 
     # Aggression (average fraction of stack committed per hand) mapped onto 0..1
     AGGRESSION_FLOOR = 0.12
     AGGRESSION_CEILING = 0.40
 
-    # Short stacks: at or below this many big blinds we shove or fold preflop
-    PUSH_FOLD_BB = 10.595
-    PUSH_MIN_CHEN_AT_3BB = 4.831     # Chen score needed to shove with ~3 big blinds...
-    PUSH_MIN_CHEN_PER_BB = 0.614     # ...rising by this much per extra big blind
-    PUSH_MIN_CHEN_CAP = 9.228
-    PUSH_POSITION_WEIGHT = 3.0     # Best vs worst position swing, in Chen points
-    PUSH_HEADS_UP_BONUS = 1.0      # Shove this much looser heads-up
-    PUSH_CALL_CHEN = 7.002             # Chen needed to just call a small bet when short
+    # Enter the precomputed Nash-style push/fold strategy at short effective stacks.
+    # Blinds and stack depth are expressed in BB, so this works at 10/20 and 100/200.
+    PUSH_FOLD_BB = 10.903
 
     # Stack awareness. "M" is our chips divided by what one orbit of blinds and antes costs (in big blinds)
-    URGENCY_START_M = 22.964         # Below this we start loosening up...
+    URGENCY_START_M = 22.0         # Below this we start loosening up...
     URGENCY_FULL_M = 9.0           # ...and are fully desperate here
-    URGENCY_SCORE_BONUS = 2.309      # Extra Chen points for opening/calling at full urgency
+    URGENCY_SCORE_BONUS = 2.5      # Extra Chen points for opening/calling at full urgency
     URGENCY_STEAL_BONUS = 0.5      # Steals this much more often at full urgency
     URGENCY_VALUE_DISCOUNT = 0.05  # Bets with this much less equity at full urgency
     URGENCY_BLUFF_FREQ = 0.5       # Chance of betting a decent hand that missed, at full urgency
     BIG_STACK_STEAL_BONUS = 0.15   # Steals more when we cover everyone
-    PUSH_DESPERATE_M = 3.5         # At or below this, shove any two cards when first in
     SHORT_COMMIT_M = 12.0          # At or below this, putting in half our chips already counts as committed
     SHORT_COMMIT_THRESHOLD = 0.5
     SHORT_COMMITTED_SHOVE_EQUITY = 0.48
 
-    # 1. Early busts: while stacks are deep, a lost big pot ends our tournament, so ask for more before risking it
-    DEEP_CAUTION_START_M = 25.0    # Caution starts growing above this M...
-    DEEP_CAUTION_FULL_M = 50.0     # ...and is full here
-    DEEP_CALLOFF_EXTRA = 0.048      # Extra equity margin to call off a big preflop bet at full caution
-    DEEP_CALL_EXTRA = 0.042         # Extra equity margin to call a postflop bet at full caution
-    DEEP_RAISE_EXTRA = 0.03        # Extra equity to raise postflop at full caution
-    DEEP_BLUFF_STACK_SHARE = 0.25  # While deep a bluff may only cost this share of our chips
+    # Winner-takes-all / peak-chip scoring has no conventional ICM bubble premium.
+    # Keep deep-stack buffers at zero: a chip leader has no extra chip-EV penalty
+    # for taking a profitable all-in. The small non-ICM bluff-size cap remains.
+    DEEP_CAUTION_START_M = 25.0
+    DEEP_CAUTION_FULL_M = 50.0
+    DEEP_CALLOFF_EXTRA = 0.0
+    DEEP_CALL_EXTRA = 0.0
+    DEEP_RAISE_EXTRA = 0.0
+    DEEP_BLUFF_STACK_SHARE = 0.25
 
-    # 3. Push/fold chart: share of hands to shove first in, heads-up, by M (linear between points)
-    USE_PUSH_CHART = True
-    PUSH_CHART = ((2.0, 1.00), (3.0, 0.97), (4.0, 0.85), (5.0, 0.72), (6.0, 0.62), (8.0, 0.48), (10.0, 0.40), (12.0, 0.32), (16.0, 0.22))
-    PUSH_MULTIWAY_PENALTY = 0.10   # Each extra opponent still to act trims the shove range by this share
-    PUSH_LEADER_FACTOR = 0.808      # ICM: a chip leader has more to lose from a coin flip
-    LEADER_CALL_EXTRA = 0.031       # ...and wants more equity to call off
+    # Optional tuning multiplier applied to the precomputed equilibrium shove share.
+    PUSH_SHARE_SCALE = 1.0
 
     # 4. Exploiting players who give up: bet whenever checked to, isolate their limps
     EXPLOIT_MIN_FOLD = 0.62        # All opponents must fold at least this often to a postflop bet
@@ -1208,19 +1520,33 @@ class PokerBot:
 
     # Calling big preflop bets by equity against the bettor's shoving range
     CALLOFF_MIN_STACK_SHARE = 0.15
-    CALLOFF_MARGIN = 0.092
+    CALLOFF_MARGIN = 0.0
     SHORT_SHOVE_SHARE = 0.55       # Default short-stack shove range for unknown non-baseline opponents
     EXPLOIT_BASELINE_SHORT_ANY_TWO = True
     EXPLOIT_BASELINE_DEEP_TOP_THREE = True
-    BASELINE_DEEP_BB = 10.0
+    BASELINE_SHORT_ANY_TWO_M = 3.5
+    BASELINE_DEEP_BB = 12.0  # Stay beyond the rival's 10.903 BB push/fold boundary
     BASELINE_FOLD_TO_FLOP_BET = 0.91
 
+    # Strategy fingerprint of the stronger uploaded opponent. This is used only
+    # to estimate that opponent's range when they shove; our own decisions use
+    # the independent cached chip-EV table above.
+    BENCHMARK_PUSH_FOLD_BB = 10.903
+    BENCHMARK_PUSH_CHART = (
+        (2.0, 1.00), (3.0, 0.97), (4.0, 0.85), (5.0, 0.72),
+        (6.0, 0.62), (8.0, 0.48), (10.0, 0.40), (12.0, 0.32), (16.0, 0.22),
+    )
+    BENCHMARK_PUSH_MULTIWAY_PENALTY = 0.10
+    BENCHMARK_PUSH_POSITION_WEIGHT = 0.40
+    BENCHMARK_PUSH_LEADER_FACTOR = 0.80
+    BENCHMARK_PUSH_SHARE_SCALE = 1.006
+
     # Non-premium preflop play
-    RAISE_MIN_SCORE = 9.387       # Adjusted score needed to raise
-    THREE_BET_MIN_SCORE = 12.484  # Adjusted score needed to raise over someone else's raise
-    CALL_BASE_SCORE = 4.478       # Adjusted score at which we'd pay nothing; each point above = 1 big blind
-    AGGRESSION_LOOSENING = 2.035  # Extra score points granted against a maximally aggressive bettor
-    POSITION_WEIGHT = 1.584       # Best vs worst position swing, in Chen points (+/- half of this)
+    RAISE_MIN_SCORE = 9.182       # Adjusted score needed to raise
+    THREE_BET_MIN_SCORE = 12.516  # Adjusted score needed to raise over someone else's raise
+    CALL_BASE_SCORE = 4.548       # Adjusted score at which we'd pay nothing; each point above = 1 big blind
+    AGGRESSION_LOOSENING = 2.094  # Extra score points granted against a maximally aggressive bettor
+    POSITION_WEIGHT = 1.763       # Best vs worst position swing, in Chen points (+/- half of this)
 
     # Preflop actions carried into postflop ranges: a raiser holds their top PFR share of hands, a caller their top VPIP share
     PF_RANGE_WEIGHT = 1.001          # 0 switches this off, 1 uses the full restriction
@@ -1233,14 +1559,13 @@ class PokerBot:
     FOUR_BET_MIN_SCORE = 10.833      # Hand score (with position) needed to re-raise a 3-bet after we opened
     FOUR_BET_FREQ = 0.601
     FOUR_BET_MAX_STACK_SHARE = 0.30
-    PUSH_SHARE_SCALE = 1.006         # Scales the whole push chart (wider above 1, tighter below)
 
     # Steals and bluffs (all scaled by how often the opponents we face fold to bets)
     STEAL_BASE_FREQ = 0.934
     STEAL_MIN_CHEN = -5
     STEAL_MIN_POSITION = 0.2
     STEAL_SIZE_BB = 2.5
-    CBET_BASE_FREQ = 0.558
+    CBET_BASE_FREQ = 0.594
     CBET_FRACTION = 0.50
     SEMI_BLUFF_BASE_FREQ = 0.41
     SEMI_BLUFF_MIN_OUTS = 8
@@ -1253,15 +1578,15 @@ class PokerBot:
     # Post flop play
     # How many knocked-out opponents to print a report for per run (env CLAUDE_REPORTS: 0 = none, -1 = no limit)
     REPORT_LIMIT = [40]
-    TIME_BUDGET = 0.28             # Seconds of equity sampling allowed per decision
-    EQUITY_SAMPLES = 250           # Monte Carlo deals per decision
-    EXTRA_SAMPLES = 750            # Added when the first estimate lands close to a decision threshold
+    TIME_BUDGET = 0.34             # Seconds of equity sampling allowed per decision
+    EQUITY_SAMPLES = 300           # Monte Carlo deals per decision
+    EXTRA_SAMPLES = 900            # Added when the first estimate lands close to a decision threshold
     EQUITY_UNCERTAIN_BAND = 0.06
     COMMIT_THRESHOLD = 0.828        # Once we've put in more than this share of our chips, we stop folding lightly
-    COMMITTED_SHOVE_EQUITY = 0.608  # ...and shove only if we have at least this much equity
+    COMMITTED_SHOVE_EQUITY = 0.584  # ...and shove only if we have at least this much equity
     VALUE_BET_EQUITY = 0.541        # Equity needed to bet when we could check
     RAISE_EQUITY = 0.703            # Equity needed to raise a bet
-    CALL_MARGIN = 0.047             # Equity we want on top of the pot odds before calling
+    CALL_MARGIN = 0.044             # Equity we want on top of the pot odds before calling
     MIN_BET_FRACTION = 0.328        # Bet size as a fraction of the pot at 50% equity...
     MAX_BET_FRACTION = 1.15        # ...rising to this at 100% equity
     MAX_BET_FRACTION_BULLIED = 1.25
@@ -1289,8 +1614,8 @@ class PokerBot:
     LBR_MAX_STACK_FRACTION = 0.40  # Avoid committing a deep stack with a one-street approximation
 
     # Opponent hand ranges when they bet: they need at least this Chen score
-    RANGE_BASE = 2.933
-    RANGE_SIZE_WEIGHT = 7.058     # Bigger bets mean stronger ranges
+    RANGE_BASE = 2.872
+    RANGE_SIZE_WEIGHT = 5.949     # Bigger bets mean stronger ranges
     RANGE_LOOSE_WEIGHT = 6.0    # Loose players (high VPIP) have weaker ranges
     RANGE_PASSIVE_WEIGHT = 4.0  # Passive players betting means strength
     RANGE_TIGHT_WEIGHT = 5.0    # Rare preflop raisers betting means strength
@@ -1736,14 +2061,22 @@ class PokerBot:
         if facing_all_in:
             ranges, range_modes = self._preflop_ranges(state, opponents, to_call, bb)
             required, pot_layers = self._call_price(state, opponents, to_call)
-            margin = self.CALLOFF_MARGIN + self.DEEP_CALLOFF_EXTRA * self._deep_caution(m)
+            margin = 0.0  # No multi-place ICM premium in a winner-takes-all chip-EV proxy
             equity = self._equity(me.hole_cards, [], len(opponents), ranges,
                                   [required + margin], range_modes, pot_layers)
             return Action.call() if equity >= required + margin else Action.fold()
 
-        # Short stack: shove or fold
-        if m <= self.PUSH_FOLD_BB:
-            return self._push_fold(state, chen, position, opponents, to_call, bb, m)
+        # Short stack: use effective stack in big blinds, not M. M is useful for
+        # orbit urgency, but Nash push/fold tables are parameterised by effective
+        # BB depth (hero stack capped by the largest live opponent stack).
+        hero_total = max(0, me.chips_in_stack + me.chips_bet)
+        largest_live_stack = max(
+            (p.chips_in_stack + p.chips_bet for p in opponents),
+            default=hero_total,
+        )
+        effective_stack_bb = min(hero_total, largest_live_stack) / max(1, bb)
+        if effective_stack_bb <= self.PUSH_FOLD_BB:
+            return self._push_fold(state, chen, opponents, to_call, bb)
 
         # Premium hands: build the pot, and if anyone raises, re-raise (all-in if it's getting big)
         premium_threshold = self.PREMIUM_SCORE - self.MAX_PREMIUM_DROP * level
@@ -1764,7 +2097,7 @@ class PokerBot:
         if opponents and facing_raise and to_call > 0 and to_call >= self.CALLOFF_MIN_STACK_SHARE * stack:
             ranges, range_modes = self._preflop_ranges(state, opponents, to_call, bb)
             required, pot_layers = self._call_price(state, opponents, to_call)
-            margin = self.CALLOFF_MARGIN + self.DEEP_CALLOFF_EXTRA * self._deep_caution(m)
+            margin = 0.0  # No multi-place ICM premium in a winner-takes-all chip-EV proxy
             equity = self._equity(me.hole_cards, [], len(opponents), ranges,
                                   [required + margin], range_modes, pot_layers)
             if equity >= required + margin:
@@ -1780,12 +2113,11 @@ class PokerBot:
             ranges, range_modes = self._preflop_ranges(state, opponents, to_call, bb)
             required, pot_layers = self._call_price(state, opponents, to_call)
             bettor_kind = self.tracker.classify(highest_opponent.id)
-            call_margin = (
-                self.CALL_MARGIN
-                + self.DEEP_CALLOFF_EXTRA * self._deep_caution(m)
-                + 0.5 * CALL_SHIFT_BY_TYPE[bettor_kind]
-            )
-            call_margin = max(-0.02, call_margin)
+            # Avoid a generic survival premium in a winner-takes-all event;
+            # retain only the small opponent-type adjustment. If placements are
+            # based on historical peak stacks, exact prize equity needs the
+            # tournament-wide peak leaderboard, which this GameState omits.
+            call_margin = max(-0.02, 0.5 * CALL_SHIFT_BY_TYPE[bettor_kind])
             preflop_equity = self._equity(
                 me.hole_cards, [], len(opponents), ranges,
                 [required + call_margin], range_modes, pot_layers,
@@ -1844,41 +2176,67 @@ class PokerBot:
         limpers = [p for p in opponents if p.chips_bet >= bb and p.blind is not Blind.BIG]
         return all(self.tracker.classify(p.id) in (LIMPER, FOLDER, NIT, TIGHT_SHOVER, MIN_RAISER) for p in limpers)
 
-    def _push_fold(self, state: GameState, chen: int, position: float, opponents: list[Player], to_call: int, bb: int, m: float) -> Action:
-        me = state.my_player
-        stack = me.chips_in_stack
+    def _push_fold(
+        self, state: GameState, chen: float, opponents: list[Player], to_call: int, bb: int,
+    ) -> Action:
+        """Short-stack preflop decisions from precomputed Nash-style ranges.
 
+        Shoves use effective stack (BB), live player count, and the shover's
+        action-order position. Calls are evaluated by actual equity against
+        action-conditioned opponent ranges and the exact contestable pot. With
+        winner-takes-all payouts, chip-EV is used as a practical proxy and no
+        multi-place ICM premium is added. Peak-chip scoring is not modelled
+        exactly because the tournament-wide peak leaderboard is not in GameState.
+        """
+        me = state.my_player
         facing_raise = any(p.chips_bet > bb for p in opponents)
+        n_players = max(2, min(6, len(opponents) + 1))
+        hero_position = self._active_position_index(state, me)
+
         if facing_raise:
-            # Someone raised or shoved: call off only if we have the equity against their range
-            size_ratio = min(1.0, to_call / (bb * 10))
             ranges, range_modes = self._preflop_ranges(state, opponents, to_call, bb)
             required, pot_layers = self._call_price(state, opponents, to_call)
-            margin = self.CALL_MARGIN + (self.LEADER_CALL_EXTRA if self._covers_all(state, opponents) else 0.0)
-            equity = self._equity(me.hole_cards, [], len(opponents), ranges,
-                                  [required + margin], range_modes, pot_layers)
+            equity = self._equity(
+                me.hole_cards, [], len(opponents), ranges,
+                [required], range_modes, pot_layers,
+            )
+            # The equity calculation already accounts for observed shove ranges,
+            # blockers, multiway callers and side pots. Calling is profitable at
+            # the exact chip-EV break-even point in a WTA tournament.
+            return self._all_in(state, to_call) if equity >= required else Action.fold()
 
-            if equity >= required + margin:
-                return self._all_in(state, to_call)
+        # Effective stack is capped by the largest live opponent who can cover us.
+        hero_total = max(0, me.chips_in_stack + me.chips_bet)
+        largest_live_stack = max(
+            (p.chips_in_stack + p.chips_bet for p in opponents),
+            default=hero_total,
+        )
+        effective_stack_bb = min(hero_total, largest_live_stack) / max(1, bb)
+        effective_stack_bb = max(0.5, effective_stack_bb)
 
-            return Action.fold()
+        blind_profile = self._active_blind_profile(state)
+        shove_share = _NASH_PUSH_FOLD.push_share(
+            effective_stack_bb, blind_profile, hero_position,
+        )
+        shove_share *= self.PUSH_SHARE_SCALE
 
-        # First in (or only blinds/limps to deal with): shove with a strong enough hand
-        shove_min = self.PUSH_MIN_CHEN_AT_3BB + self.PUSH_MIN_CHEN_PER_BB * max(0.0, m - 3.0)
-        shove_min = min(shove_min, self.PUSH_MIN_CHEN_CAP)
-        shove_min -= (position - 0.5) * self.PUSH_POSITION_WEIGHT
-        if len(opponents) <= 1:
-            shove_min -= self.PUSH_HEADS_UP_BONUS
-        if self.USE_PUSH_CHART:
-            share = self._push_share(m, len(opponents))
-            share *= 1 + (position - 0.5) * 0.4
-            if self._covers_all(state, opponents):
-                share *= self.PUSH_LEADER_FACTOR
-            # They fold a lot (or never): shove wider against folders, tighter against callers
-            share *= max(0.7, min(1.3, self._fold_equity_ratio(opponents, preflop=True) ** 0.5))
-            shove_min = strength_for_top_share(min(1.0, share))
-        if m <= self.PUSH_DESPERATE_M:
-            shove_min = -99.0  # One more orbit of blinds and we're gone: any two cards
+        # Scale the equilibrium prior using the actual dead money (blinds, antes,
+        # and limpers) and the observed opponents' willingness to fold.
+        dead_chips = sum(
+            max(0, int(getattr(p, "chips_bet", 0) or 0))
+            for p in (getattr(state, "players", []) or [])
+            if not self._is_me(p, me)
+        )
+        dead_chips += max(0, int(getattr(state, "ante", 0) or 0)) * len(getattr(state, "players", []) or [])
+        dead_bb = dead_chips / max(1, bb)
+        extra_dead = max(0.0, dead_bb - 1.5)
+        shove_share *= min(1.25, 1.0 + 0.06 * extra_dead / max(1.0, effective_stack_bb / 4.0))
+        shove_share *= max(
+            0.70,
+            min(1.30, self._fold_equity_ratio(opponents, preflop=True) ** 0.5),
+        )
+        shove_share = max(0.0, min(1.0, shove_share))
+        shove_min = strength_for_top_share(shove_share)
 
         if chen >= shove_min:
             return self._all_in(state, to_call)
@@ -1886,10 +2244,15 @@ class PokerBot:
         if to_call == 0:
             return Action.check()
 
-        if chen >= self.PUSH_CALL_CHEN:
-            return Action.call()
-
-        return Action.fold()
+        # A limp/blind price is not an automatic Chen-score call. Check its
+        # actual expected chip value against the ranges already inferred.
+        ranges, range_modes = self._preflop_ranges(state, opponents, to_call, bb)
+        required, pot_layers = self._call_price(state, opponents, to_call)
+        equity = self._equity(
+            me.hole_cards, [], len(opponents), ranges,
+            [required], range_modes, pot_layers,
+        )
+        return Action.call() if equity >= required else Action.fold()
 
     # ----------------------------------------------------------------- postflop
 
@@ -2349,6 +2712,91 @@ class PokerBot:
                 return (first * first_n + extra * extra_n) / (first_n + extra_n)
         return first
 
+    def _benchmark_m(self, state: GameState, player: Player) -> float:
+        """Reconstruct the uploaded opponent's M value from its source code."""
+        bb = self._big_blind(state)
+        small = getattr(state, "small_blind", 0) or bb // 2
+        ante = max(0, int(getattr(state, "ante", 0) or 0))
+        table_size = len(getattr(state, "players", []) or [])
+        orbit_cost = max(1, small + bb + ante * table_size)
+        return (max(0, player.chips_in_stack + player.chips_bet) / orbit_cost) * 1.5
+
+    def _position_factor_for_player(self, state: GameState, target: Player) -> float:
+        """Position scale used by the uploaded opponent, for any seat."""
+        table = list(getattr(state, "players", []) or [])
+        if len(table) < 2:
+            return 0.5
+        target_index = next((i for i, p in enumerate(table) if self._is_me(p, target)), None)
+        small_index = next((i for i, p in enumerate(table) if p.blind is Blind.SMALL), None)
+        if target_index is None or small_index is None:
+            return 0.5
+        n = len(table)
+        offset = (target_index - small_index) % n
+        if n == 2:
+            return 0.2 if offset == 0 else 1.0
+        action_index = (offset - 2) % n
+        return 0.15 + 0.85 * action_index / (n - 1)
+
+    def _uploaded_bot_shove_share(
+        self, state: GameState, shover: Player,
+    ) -> float:
+        """Estimate the uploaded stronger bot's actual open-shove chart.
+
+        Its code uses an M-indexed chart, trims for players still in the hand,
+        position and covering the table, then adjusts for fold equity. Matching
+        this observed policy is more accurate than treating every sub-10 BB
+        shove as random or forcing a generic Nash prior onto a known opponent.
+        """
+        m = self._benchmark_m(state, shover)
+        chart = self.BENCHMARK_PUSH_CHART
+        if m <= chart[0][0]:
+            share = chart[0][1]
+        elif m >= chart[-1][0]:
+            share = chart[-1][1] * max(0.0, 1.0 - (m - chart[-1][0]) / 8.0)
+        else:
+            share = chart[-1][1]
+            for (m0, s0), (m1, s1) in zip(chart, chart[1:]):
+                if m0 <= m <= m1:
+                    share = s0 + (s1 - s0) * (m - m0) / (m1 - m0)
+                    break
+
+        active_others = [
+            p for p in (getattr(state, "players", []) or [])
+            if not self._is_me(p, shover) and not getattr(p, "has_folded", False)
+        ]
+        n_opponents = max(1, len(active_others))
+        share *= max(
+            0.30,
+            1.0 - self.BENCHMARK_PUSH_MULTIWAY_PENALTY * max(0, n_opponents - 1),
+        )
+        share *= 1.0 + (self._position_factor_for_player(state, shover) - 0.5) * self.BENCHMARK_PUSH_POSITION_WEIGHT
+
+        shover_total = max(0, shover.chips_in_stack + shover.chips_bet)
+        if all(
+            shover_total >= 1.5 * max(0, p.chips_in_stack + p.chips_bet)
+            for p in active_others
+        ):
+            share *= self.BENCHMARK_PUSH_LEADER_FACTOR
+
+        fold_ratio = self._fold_equity_ratio(active_others, preflop=True)
+        share *= max(0.70, min(1.30, fold_ratio ** 0.5))
+        share *= self.BENCHMARK_PUSH_SHARE_SCALE
+        if m <= self.BASELINE_SHORT_ANY_TWO_M:
+            return 1.0
+        return max(0.01, min(1.0, share))
+
+    def _looks_like_uploaded_benchmark(self, player_id: int | None) -> bool:
+        """Require actual short-stack observations before applying its chart."""
+        if player_id is None:
+            return False
+        profile = self.tracker.profile(player_id)
+        stats = profile["stats"]
+        return (
+            profile["kind"] in (TIGHT_SHOVER, SHOVER)
+            and stats.get("short_hands", 0) >= 2
+            and self.tracker.hands_seen(player_id) >= 3
+        )
+
     def _baseline_range_modes(self, state: GameState, opponents: list[Player], postflop: bool) -> list[str]:
         """Recognise the supplied shove/fold baseline's exact conditional ranges."""
         bb = self._big_blind(state)
@@ -2363,12 +2811,13 @@ class PokerBot:
             has_nonallin_raises = stats.get("raise_n", 0) > 0
 
             if role == "shover":
-                if start_bb < self.BASELINE_DEEP_BB:
+                if self._benchmark_m(state, player) <= self.BASELINE_SHORT_ANY_TWO_M:
                     if self.EXPLOIT_BASELINE_SHORT_ANY_TWO and kind in (UNKNOWN, TIGHT_SHOVER, SHOVER):
                         modes[i] = "random"
-                elif (self.EXPLOIT_BASELINE_DEEP_TOP_THREE and not has_nonallin_raises
+                elif (start_bb >= self.BASELINE_DEEP_BB
+                      and self.EXPLOIT_BASELINE_DEEP_TOP_THREE and not has_nonallin_raises
                       and kind in (TIGHT_SHOVER, NIT, FOLDER)
-                    and self.tracker.hands_seen(pid) >= 3):
+                      and self.tracker.hands_seen(pid) >= 3):
                     modes[i] = "basic_strong"
                 continue
 
@@ -2439,17 +2888,70 @@ class PokerBot:
                 ranges[i] = max(ranges[i], bet_min)
         return ranges
 
+    @staticmethod
+    def _preflop_action_rank(state: GameState, target: Player) -> int:
+        """Return the target's preflop action-order rank (0 acts first)."""
+        table = list(getattr(state, "players", []) or [])
+        if not table:
+            return 0
+        target_index = next((i for i, p in enumerate(table) if p is target), None)
+        if target_index is None and getattr(target, "id", None) is not None:
+            target_index = next((i for i, p in enumerate(table) if p.id == target.id), None)
+        if target_index is None:
+            return 0
+        small_blind_index = next((i for i, p in enumerate(table) if p.blind is Blind.SMALL), None)
+        if small_blind_index is None or len(table) < 2:
+            return target_index
+        offset = (target_index - small_blind_index) % len(table)
+        return (offset - 2) % len(table)
+
+    def _active_preflop_players(self, state: GameState) -> list[Player]:
+        """Live seats sorted in current preflop action order."""
+        active = [
+            p for p in (getattr(state, "players", []) or [])
+            if not getattr(p, "has_folded", False)
+        ]
+        active.sort(key=lambda player: self._preflop_action_rank(state, player))
+        return active
+
+    def _active_blind_profile(self, state: GameState) -> tuple[float, ...]:
+        """Blind amounts posted by each active seat in action order."""
+        active = self._active_preflop_players(state)
+        return tuple(
+            0.5 if p.blind is Blind.SMALL else (1.0 if p.blind is Blind.BIG else 0.0)
+            for p in active
+        )
+
+    def _active_position_index(self, state: GameState, target: Player) -> int:
+        """Position among live players, in preflop action order."""
+        active = self._active_preflop_players(state)
+        if not active:
+            return 0
+        for index, player in enumerate(active):
+            if self._is_me(player, target):
+                return index
+            if target.id is not None and player.id == target.id:
+                return index
+        fallback = self._position_factor(state, preflop=True)
+        return int(round(fallback * max(0, len(active) - 1)))
+
     def _preflop_ranges(self, state: GameState, opponents: list[Player], to_call: int, bb: int) -> tuple[list[float], list[str]]:
-        """Estimate each opponent's preflop range, recognising exact baseline shoves."""
+        """Action-conditioned ranges, with Nash priors for short-stack shoves/calls."""
         ranges = [0.0] * len(opponents)
         modes = [""] * len(opponents)
         if not opponents:
             return ranges, modes
 
         t = self.tracker
-        # Build an action-conditioned range for every opponent. This matters
-        # when two or more players enter a pot: treating every caller except the
-        # largest bettor as random materially overstates our equity.
+        hero = state.my_player
+        n_players = max(2, min(6, len(opponents) + 1))
+        hero_start = self._start_chips or (hero.chips_in_stack + hero.chips_bet)
+        shovers = [p for p in opponents if t.preflop_role(p.id) == "shover"]
+        main_shover = max(shovers, key=lambda p: p.chips_bet) if shovers else None
+        main_shover_position = (
+            self._active_position_index(state, main_shover) if main_shover is not None else 0
+        )
+
         for i, player in enumerate(opponents):
             pid = player.id
             role = t.preflop_role(pid)
@@ -2460,9 +2962,11 @@ class PokerBot:
             has_nonallin_raises = stats.get("raise_n", 0) > 0
 
             if role == "shover":
-                if (start_bb < self.BASELINE_DEEP_BB
+                if (self._benchmark_m(state, player) <= self.BASELINE_SHORT_ANY_TWO_M
                         and self.EXPLOIT_BASELINE_SHORT_ANY_TWO
                         and kind in (UNKNOWN, TIGHT_SHOVER, SHOVER)):
+                    # The uploaded bot only shoves any two at M <= 3.5, not
+                    # throughout its entire sub-10 BB push/fold region.
                     modes[i] = "random"
                     continue
                 if (start_bb >= self.BASELINE_DEEP_BB
@@ -2473,26 +2977,72 @@ class PokerBot:
                     modes[i] = "basic_strong"
                     continue
 
-                short = start < self.PUSH_FOLD_BB * bb
-                share = t.shove_share(pid, short)
-                if kind == SHOVER:
-                    share = 1.0
+                effective_bb = min(start, hero_start) / max(1, bb)
+                observed_share = t.shove_share(pid, short=(start_bb <= self.PUSH_FOLD_BB))
+                if effective_bb <= self.PUSH_FOLD_BB:
+                    this_shover_position = self._active_position_index(state, player)
+                    blind_profile = self._active_blind_profile(state)
+                    nash_share = _NASH_PUSH_FOLD.push_share(
+                        effective_bb, blind_profile, this_shover_position,
+                    )
+                    hands_seen = t.hands_seen(pid)
+                    if self._looks_like_uploaded_benchmark(pid):
+                        # Chart fingerprint explains its intentionally wide
+                        # 4-10 BB shoves. A little observed-rate blending guards
+                        # against small samples and opponent drift.
+                        chart_share = self._uploaded_bot_shove_share(state, player)
+                        observed_weight = min(0.30, hands_seen / (hands_seen + 30.0))
+                        share = (1.0 - observed_weight) * chart_share + observed_weight * observed_share
+                    else:
+                        observed_weight = min(0.80, hands_seen / (hands_seen + 8.0))
+                        share = (1.0 - observed_weight) * nash_share + observed_weight * observed_share
+                else:
+                    # The short-stack table is not extrapolated to deep all-ins;
+                    # rely on this opponent's deep-shove history / prior instead.
+                    share = observed_share
+                if kind == SHOVER and not self._looks_like_uploaded_benchmark(pid):
+                    # A "shover" label is evidence of a wide range, not proof
+                    # of any-two. Use the smoothed observed shove frequency.
+                    share = max(share, observed_share)
                 elif kind == MANIAC:
                     share = max(share, 0.50)
-                elif kind in (NIT, FOLDER) and not short:
-                    share = min(share, 0.10)
-                if short and kind in (UNKNOWN, TIGHT_SHOVER, SHOVER):
-                    share = max(share, self.SHORT_SHOVE_SHARE)
-                ranges[i] = strength_for_top_share(share)
+                elif kind in (NIT, FOLDER) and hands_seen >= 5:
+                    share = min(share, 0.10 if start_bb > self.BASELINE_DEEP_BB else share)
+                ranges[i] = strength_for_top_share(max(0.01, min(1.0, share)))
                 continue
 
-            # A caller/limper/raiser has already selected a range by choosing
-            # to enter the pot. _preflop_min uses VPIP/PFR and player type.
+            # A player who continued after a short-stack shove should be modelled
+            # with the precomputed Nash calling range, not their general VPIP.
+            shover_start = (
+                t.starting_stack(main_shover.id) or
+                (main_shover.chips_in_stack + main_shover.chips_bet)
+            ) if main_shover is not None else 0
+            called_effective_bb = min(start, shover_start, hero_start) / max(1, bb) if main_shover is not None else float("inf")
+            called_shove = (
+                main_shover is not None
+                and called_effective_bb <= self.PUSH_FOLD_BB
+                and player.chips_bet >= min(main_shover.chips_bet, start)
+                and role in ("caller", "limper", "raiser")
+            )
+            if called_shove:
+                effective_bb = called_effective_bb
+                caller_position = self._active_position_index(state, player)
+                blind_profile = self._active_blind_profile(state)
+                call_share = _NASH_PUSH_FOLD.call_share(
+                    effective_bb, blind_profile, main_shover_position, caller_position,
+                )
+                # Adapt the equilibrium prior to clear, observed player styles.
+                if kind in (STATION, SHOVER, MANIAC):
+                    call_share = min(0.95, call_share * 1.25)
+                elif kind in (NIT, FOLDER, TIGHT_SHOVER):
+                    call_share *= 0.80
+                ranges[i] = strength_for_top_share(max(0.01, min(0.95, call_share)))
+                continue
+
+            # Ordinary callers/limpers/raisers retain the existing opponent model.
             if role in ("raiser", "limper", "caller"):
                 ranges[i] = self._preflop_min(player)
                 if role == "raiser" and kind not in (SHOVER, MANIAC, MIN_RAISER):
-                    # Large opens are stronger than small opens, even for a
-                    # player whose general PFR is fairly loose.
                     raise_excess = max(0.0, player.chips_bet - bb)
                     size_ratio = min(1.0, raise_excess / max(1.0, 10.0 * bb))
                     size_range = 0.70 * self._range_min_chen(pid, size_ratio)
@@ -2577,20 +3127,6 @@ class PokerBot:
         span = self.DEEP_CAUTION_FULL_M - self.DEEP_CAUTION_START_M
         return max(0.0, min(1.0, (m - self.DEEP_CAUTION_START_M) / span))
 
-    def _push_share(self, m: float, n_opponents: int) -> float:
-        """Share of hands to shove first in, from the chart, trimmed for the players still to act."""
-        chart = self.PUSH_CHART
-        if m <= chart[0][0]:
-            share = chart[0][1]
-        elif m >= chart[-1][0]:
-            share = chart[-1][1] * max(0.0, 1 - (m - chart[-1][0]) / 8.0)
-        else:
-            share = chart[-1][1]
-            for (m0, s0), (m1, s1) in zip(chart, chart[1:]):
-                if m0 <= m <= m1:
-                    share = s0 + (s1 - s0) * (m - m0) / (m1 - m0)
-                    break
-        return share * max(0.3, 1 - self.PUSH_MULTIWAY_PENALTY * max(0, n_opponents - 1)) * self.PUSH_SHARE_SCALE
 
     def _all_fold_prone(self, opponents: list[Player], preflop: bool = False) -> bool:
         """Every opponent still in folds to bets often enough that we can just bet."""
