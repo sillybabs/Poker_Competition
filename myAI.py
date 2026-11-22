@@ -234,6 +234,122 @@ def _pair_scores() -> list:
     return _PAIR_SCORES
 
 
+def _sample_joint_range_hands(
+    candidates: dict[int, list[tuple[int, int]]],
+    deck: list[int] | set[int],
+    rng,
+    rejection_attempts: int = 32,
+) -> dict[int, tuple[int, int]] | None:
+    """Sample mutually compatible opponent hands from all supplied ranges.
+
+    Independent range draws are accepted only when every dealt card is unique.
+    Rejection sampling therefore preserves each opponent's range distribution
+    conditional on the real-card, no-collision constraint. A randomized
+    backtracking fallback handles rare cases where rejection is inefficient.
+
+    Returns None only when no disjoint assignment exists (for example, four
+    players all restricted to the six AA combinations). Callers can then relax
+    the least-supported range explicitly rather than silently randomizing a
+    player because a greedy earlier choice happened to consume their combos.
+    """
+    if not candidates:
+        return {}
+
+    available = set(deck)
+    options = {
+        player_index: [
+            pair for pair in player_options
+            if len(pair) == 2 and pair[0] != pair[1]
+            and pair[0] in available and pair[1] in available
+        ]
+        for player_index, player_options in candidates.items()
+    }
+    if any(not player_options for player_options in options.values()):
+        return None
+
+    player_indices = list(options)
+
+    # Exact rejection sampler: each joint proposal is drawn from the product
+    # of the individual ranges; conditioning on no card collisions is the
+    # correct joint distribution for cards dealt without replacement.
+    for _ in range(max(1, rejection_attempts)):
+        selected: dict[int, tuple[int, int]] = {}
+        used: set[int] = set()
+        valid = True
+        for player_index in player_indices:
+            player_options = options[player_index]
+            pair = player_options[rng.randrange(len(player_options))]
+            if pair[0] in used or pair[1] in used:
+                valid = False
+                break
+            selected[player_index] = pair
+            used.update(pair)
+        if valid:
+            return selected
+
+    # Rare high-collision fallback. Search the smallest ranges first and
+    # randomize candidate order so we do not repeatedly privilege one hand.
+    order = sorted(player_indices, key=lambda index: len(options[index]))
+    used: set[int] = set()
+    selected: dict[int, tuple[int, int]] = {}
+    search_nodes = [0]
+    node_limit = 25000
+
+    def assign(depth: int) -> bool:
+        if depth >= len(order):
+            return True
+        search_nodes[0] += 1
+        if search_nodes[0] > node_limit:
+            return False
+
+        player_index = order[depth]
+        feasible = [
+            pair for pair in options[player_index]
+            if pair[0] not in used and pair[1] not in used
+        ]
+        rng.shuffle(feasible)
+        for pair in feasible:
+            selected[player_index] = pair
+            used.update(pair)
+            if assign(depth + 1):
+                return True
+            used.remove(pair[0])
+            used.remove(pair[1])
+            selected.pop(player_index, None)
+        return False
+
+    return selected if assign(0) else None
+
+
+def _expand_joint_range_options(
+    options: list[tuple[int, int]],
+    deck: list[int] | set[int],
+) -> list[tuple[int, int]]:
+    """Widen a constrained range by the next weaker combinations.
+
+    Used only when several individually valid opponent ranges have no possible
+    joint deal. This is safer than silently replacing one opponent with any two.
+    """
+    if not options:
+        return options
+    existing = set(options)
+    scored = _pair_scores()
+    weakest_score = min(
+        (score for score, a, b in scored if (a, b) in existing),
+        default=float('-inf'),
+    )
+    available = set(deck)
+    extra = [
+        (a, b) for score, a, b in scored
+        if score < weakest_score and a in available and b in available
+        and (a, b) not in existing
+    ]
+    if not extra:
+        return options
+    batch = max(8, min(64, len(options) // 3 or 8))
+    return options + extra[:batch]
+
+
 def estimate_equity(
     hole_cards: Iterable[Card],
     community_cards: Iterable[Card],
@@ -318,17 +434,32 @@ def estimate_equity(
         remaining = set(deck)
         hands: list[tuple[int, int] | None] = [None] * n_opponents
 
-        # Deal constrained opponents first. Choose only from combinations still
-        # available after all previously dealt hands, preserving exact ranges.
-        # Deal the narrowest ranges first to reduce range collisions in
-        # multiway pots (e.g. several opponents with similarly tight shove ranges).
-        for i, options in sorted(candidates.items(), key=lambda item: len(item[1])):
-            feasible = [(a, b) for a, b in options if a in remaining and b in remaining]
-            if feasible:
-                a, b = feasible[rng.randrange(len(feasible))]
-                hands[i] = (a, b)
-                remaining.remove(a)
-                remaining.remove(b)
+        # Assign every range-constrained opponent jointly. The old greedy deal
+        # could consume the only combinations available to a later opponent;
+        # it then silently dealt that player a random hand, widening their range
+        # and inflating our multiway equity.
+        active_candidates = dict(candidates)
+        joint_hands = _sample_joint_range_hands(active_candidates, remaining, rng)
+        while joint_hands is None and active_candidates:
+            # The supplied opponent ranges are mutually impossible for this
+            # blocker configuration. Widen the narrowest range by the next
+            # weaker starting-hand combinations first. Only remove a constraint
+            # if that range has no weaker combinations left to add.
+            least_supported = min(
+                active_candidates, key=lambda index: len(active_candidates[index])
+            )
+            current_options = active_candidates[least_supported]
+            expanded = _expand_joint_range_options(current_options, remaining)
+            if len(expanded) > len(current_options):
+                active_candidates[least_supported] = expanded
+            else:
+                active_candidates.pop(least_supported)
+            joint_hands = _sample_joint_range_hands(active_candidates, remaining, rng)
+        if joint_hands:
+            for i, hand in joint_hands.items():
+                hands[i] = hand
+                remaining.remove(hand[0])
+                remaining.remove(hand[1])
 
         open_seats = [i for i, hand in enumerate(hands) if hand is None]
         draw_count = missing + 2 * len(open_seats)
