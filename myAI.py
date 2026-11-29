@@ -520,7 +520,7 @@ _CHEN_TABLE = _build_chen_table()
 # Instead every starting hand is ranked by how often it actually wins against a random hand (heads-up, all the way to the
 # river, ties split; 80,000 simulated deals each). The ranking is then put on a scale in the same units the bot's thresholds
 # were tuned in (AA = 20 ... 72o = -1), so "the top 12% of hands" means exactly the best 12% of the 1326 combinations.
-
+    
 _EQUITY_VS_RANDOM = {
     "AA": 0.853, "KK": 0.824, "QQ": 0.797, "JJ": 0.776, "TT": 0.749,
     "99": 0.719, "88": 0.690, "AKs": 0.671, "77": 0.662, "AQs": 0.661,
@@ -975,6 +975,15 @@ class OpponentTracker:
     - bully_level: how often we fold a decent hand to their bets
     """
 
+    # Showdown learning. The cards players turn over are the one thing we can never infer from betting.
+    SD_MIN_SAMPLES = 3          # shown hands needed before a player's hand floor is used
+    SD_MAX_SAMPLES = 40         # keep only their most recent showdowns
+    SD_FLOOR_QUANTILE = 0.25    # the "weakest typical" hand: a low quantile, not the single worst
+    SD_BLUFF_PRIOR = 0.15       # share of late-street bettors we assume show nothing, before we know them
+    SD_BLUFF_PRIOR_WEIGHT = 4
+
+    USE_SHOWDOWN_INFO = True   # master switch for everything that reads shown hands
+
     PRIOR_FRACTION = 0.12  # What we assume about a player we know nothing about
     PRIOR_WEIGHT = 3       # How many "virtual hands" the prior is worth
 
@@ -1031,6 +1040,10 @@ class OpponentTracker:
         self._street_aggr: dict[int, dict[int, int]] = {}
         # id -> [faced, folded, raised back] for our bets, before the flop (0) and after it (1)
         self._reaction: dict[int, list[list[int]]] = {}
+        # Showdown evidence (only from finished-hand records): id -> role -> recent shown hand scores,
+        # and id -> [times they bet/raised the turn or river and showed, times their hole cards added nothing]
+        self._sd_scores: dict[int, dict[str, list[float]]] = {}
+        self._sd_bluff: dict[int, list[int]] = {}
         self._hand_bb = 0
         self._last_observed_bets: dict[int, int] = {}
         self._last_observed_board_size: int | None = None
@@ -1101,44 +1114,183 @@ class OpponentTracker:
         for player_id, (start, lowest) in self._current.items():
             if start <= 0:
                 continue
+            self._commit(player_id, start, lowest, self._notes.get(player_id), self._hand_bb)
+        self.discard_hand()
 
-            fraction = min(1.0, max(0.0, (start - lowest) / start))
-            self._fraction_totals[player_id] = self._fraction_totals.get(player_id, 0.0) + fraction
-            self._hands[player_id] = self._hands.get(player_id, 0) + 1
-
-            notes = self._notes.get(player_id)
-            if notes is not None:
-                self._vpip_hands[player_id] = self._vpip_hands.get(player_id, 0) + int(notes.vpip)
-                self._pfr_hands[player_id] = self._pfr_hands.get(player_id, 0) + int(notes.pfr)
-                self._shove_hands[player_id] = self._shove_hands.get(player_id, 0) + int(notes.shove)
-                self._aggr_events[player_id] = self._aggr_events.get(player_id, 0) + len(notes.aggr_streets)
-                self._call_events[player_id] = self._call_events.get(player_id, 0) + len(notes.call_streets)
-                self._limp_hands[player_id] = self._limp_hands.get(player_id, 0) + int(notes.limp)
-                if notes.raise_bb > 0 and not notes.shove:  # Shoves say nothing about how big they open
-                    self._raise_size_sum[player_id] = self._raise_size_sum.get(player_id, 0.0) + notes.raise_bb
-                    self._raise_size_n[player_id] = self._raise_size_n.get(player_id, 0) + 1
-                for frac in notes.bet_fracs.values():
-                    self._bet_frac_sum[player_id] = self._bet_frac_sum.get(player_id, 0.0) + min(frac, 3.0)
-                    self._bet_frac_n[player_id] = self._bet_frac_n.get(player_id, 0) + 1
-                for street in notes.aggr_streets:
-                    by_street = self._street_aggr.setdefault(player_id, {})
-                    by_street[street] = by_street.get(street, 0) + 1
-
-            # Did they shove with a short stack (where everyone shoves) or a deep one (where it means something)?
-            if self._hand_bb > 0:
-                shoved = int(notes is not None and notes.shove)
-                if start <= self.SHORT_STACK_BB * self._hand_bb:
-                    self._short_hands[player_id] = self._short_hands.get(player_id, 0) + 1
-                    self._short_shoves[player_id] = self._short_shoves.get(player_id, 0) + shoved
-                else:
-                    self._deep_hands[player_id] = self._deep_hands.get(player_id, 0) + 1
-                    self._deep_shoves[player_id] = self._deep_shoves.get(player_id, 0) + shoved
-
+    def discard_hand(self) -> None:
+        """Forget the inferred notes of the current hand without counting them."""
         self._current.clear()
         self._notes.clear()
         self._last_observed_bets.clear()
         self._last_observed_board_size = None
         self._last_observed_table_max = 0
+
+    def _commit(self, player_id: int, start: int, lowest: int, notes, hand_bb: int) -> None:
+        fraction = min(1.0, max(0.0, (start - lowest) / start))
+        self._fraction_totals[player_id] = self._fraction_totals.get(player_id, 0.0) + fraction
+        self._hands[player_id] = self._hands.get(player_id, 0) + 1
+
+        if notes is not None:
+            self._vpip_hands[player_id] = self._vpip_hands.get(player_id, 0) + int(notes.vpip)
+            self._pfr_hands[player_id] = self._pfr_hands.get(player_id, 0) + int(notes.pfr)
+            self._shove_hands[player_id] = self._shove_hands.get(player_id, 0) + int(notes.shove)
+            self._aggr_events[player_id] = self._aggr_events.get(player_id, 0) + len(notes.aggr_streets)
+            self._call_events[player_id] = self._call_events.get(player_id, 0) + len(notes.call_streets)
+            self._limp_hands[player_id] = self._limp_hands.get(player_id, 0) + int(notes.limp)
+            if notes.raise_bb > 0 and not notes.shove:  # Shoves say nothing about how big they open
+                self._raise_size_sum[player_id] = self._raise_size_sum.get(player_id, 0.0) + notes.raise_bb
+                self._raise_size_n[player_id] = self._raise_size_n.get(player_id, 0) + 1
+            for frac in notes.bet_fracs.values():
+                self._bet_frac_sum[player_id] = self._bet_frac_sum.get(player_id, 0.0) + min(frac, 3.0)
+                self._bet_frac_n[player_id] = self._bet_frac_n.get(player_id, 0) + 1
+            for street in notes.aggr_streets:
+                by_street = self._street_aggr.setdefault(player_id, {})
+                by_street[street] = by_street.get(street, 0) + 1
+
+        # Did they shove with a short stack (where everyone shoves) or a deep one (where it means something)?
+        if hand_bb > 0:
+            shoved = int(notes is not None and notes.shove)
+            if start <= self.SHORT_STACK_BB * hand_bb:
+                self._short_hands[player_id] = self._short_hands.get(player_id, 0) + 1
+                self._short_shoves[player_id] = self._short_shoves.get(player_id, 0) + shoved
+            else:
+                self._deep_hands[player_id] = self._deep_hands.get(player_id, 0) + 1
+                self._deep_shoves[player_id] = self._deep_shoves.get(player_id, 0) + shoved
+
+    def _ingest_showdown(self, record, notes: dict) -> None:
+        """Learn from the hole cards shown at the end of a hand.
+
+        Two things are kept per player: how strong the hands were that they showed after raising or
+        calling before the flop, and how often a turn/river bettor turned over a hand that added
+        nothing to the board (a bluff, or a hand that missed).
+        """
+        shown = getattr(record, "shown", None) or {}
+        board = list(getattr(record, "board", []) or [])
+        for pid, cards in shown.items():
+            hole = list(cards)
+            n = notes.get(pid)
+            if pid is None or n is None or len(hole) != 2:
+                continue
+            if n.shove:
+                role = "shover"
+            elif n.pfr:
+                role = "raiser"
+            elif n.vpip:
+                role = "caller"
+            else:
+                role = None  # the big blind who just checked says nothing about what they play
+            if role is not None:
+                bucket = self._sd_scores.setdefault(pid, {}).setdefault(role, [])
+                bucket.append(float(hand_score(hole)))
+                del bucket[:-self.SD_MAX_SAMPLES]
+            if len(board) >= 5 and (n.aggr_streets & {4, 5}):
+                full = evaluate_hand(hole + board)
+                alone = evaluate_hand(board)
+                air = full[0] == alone[0] and full[0] <= 1  # their cards made no pair or better
+                tally = self._sd_bluff.setdefault(pid, [0, 0])
+                tally[0] += 1
+                tally[1] += int(air)
+
+    def showdown_floor(self, player_id: int | None, role: str) -> tuple[float | None, int]:
+        """The weakest typical hand (a low quantile of the hands shown) after this preflop role, and how many we saw."""
+        values = sorted(self._sd_scores.get(player_id, {}).get(role, ())) if player_id is not None else []
+        n = len(values)
+        if n < self.SD_MIN_SAMPLES:
+            return None, n
+        return values[int(self.SD_FLOOR_QUANTILE * (n - 1))], n
+
+    def showdown_bluff(self, player_id: int | None) -> tuple[float, int, float | None]:
+        """(smoothed share of late-street bets that showed nothing, how many we saw, the raw share or None)."""
+        bettor, air = self._sd_bluff.get(player_id, (0, 0)) if player_id is not None else (0, 0)
+        smoothed = (air + self.SD_BLUFF_PRIOR * self.SD_BLUFF_PRIOR_WEIGHT) / (bettor + self.SD_BLUFF_PRIOR_WEIGHT)
+        return smoothed, bettor, (air / bettor if bettor else None)
+
+    def ingest_record(self, record) -> bool:
+        """Count one finished hand EXACTLY, from the engine's HandRecord.
+
+        The inferred path only sees a hand at our own turns, so it misses every
+        action after we fold and every hand we never act in. A record has all of
+        it, so VPIP, PFR, shoves, sizing and street aggression become exact and
+        come from every hand at the table.
+        """
+        bb = int(getattr(record, "big_blind", 0) or 0)
+        players = list(getattr(record, "players", []) or [])
+        if bb <= 0 or len(players) < 2:
+            return False
+        small = int(getattr(record, "small_blind", 0) or 0)
+        ante = int(getattr(record, "ante", 0) or 0)
+        won = getattr(record, "won", {}) or {}
+
+        start = {}
+        notes = {}
+        bets = {}
+        pot = 0
+        for pl in players:
+            if pl.id is None:
+                continue
+            start[pl.id] = pl.chips_in_stack + pl.chips_bet - int(won.get(pl.id, 0) or 0)
+            notes[pl.id] = _HandNotes()
+            posted = small if pl.blind is Blind.SMALL else bb if pl.blind is Blind.BIG else 0
+            posted = max(0, min(posted, start[pl.id] - ante))
+            bets[pl.id] = posted
+            pot += posted + min(ante, start[pl.id])
+        blinds = {pl.id: pl.blind for pl in players if pl.id is not None}
+
+        street = 0
+        table_max = max(bets.values(), default=0)
+        for act in getattr(record, "actions", []) or []:
+            if act.id not in notes:
+                continue
+            if act.street != street:
+                street = act.street
+                bets = {pid: 0 for pid in bets}
+                table_max = 0
+            n = notes[act.id]
+            board_size = 0 if street == 0 else street + 2
+            kind = act.kind.value if hasattr(act.kind, "value") else str(act.kind)
+            put = 0
+            if kind in ("call", "raise"):
+                put = max(0, act.chips_bet - bets.get(act.id, 0))
+            if kind == "call" and put > 0:
+                if board_size == 0:
+                    n.vpip = True
+                    n.preflop_called = True
+                    if table_max <= bb and blinds.get(act.id) is not Blind.BIG:
+                        n.limp = True
+                else:
+                    n.call_streets.add(board_size)
+                    n.postflop_called.add(board_size)
+            elif kind == "raise":
+                if board_size == 0:
+                    n.vpip = True
+                    n.pfr = True
+                    n.preflop_raised = True
+                    n.raise_bb = act.chips_bet / bb
+                    if getattr(act, "all_in", False):
+                        n.shove = True
+                else:
+                    n.aggr_streets.add(board_size)
+                    n.postflop_raised.add(board_size)
+                    pot_after = pot + put
+                    if pot_after > act.chips_bet:
+                        n.bet_fracs[board_size] = act.chips_bet / (pot_after - act.chips_bet)
+            if put:
+                bets[act.id] = act.chips_bet
+                pot += put
+                table_max = max(table_max, act.chips_bet)
+
+        try:
+            self._ingest_showdown(record, notes)
+        except Exception:
+            pass  # showdown learning must never break the exact tracking
+
+        for pid, st in start.items():
+            if st <= 0:
+                continue
+            # chips_bet on the record is everything they put in (ante included, uncalled returned)
+            put_in = next((pl.chips_bet for pl in players if pl.id == pid), 0)
+            self._commit(pid, st, max(0, st - put_in), notes[pid], bb)
+        return True
 
     def _observe_action_changes(
         self, players: list[Player], board_size: int, big_blind: int, table_max: int,
@@ -1370,7 +1522,8 @@ class OpponentTracker:
                 kind = TIGHT_SHOVER
             elif pfr >= 0.35 and raise_bb is not None and raise_bb <= 2.6 and st["raise_n"] >= 2:
                 kind = MIN_RAISER
-            elif pfr >= 0.5 or (post >= 4 and aggr_freq is not None and aggr_freq >= 0.75 and vpip >= 0.5):
+            elif (pfr >= 0.5 or (post >= 4 and aggr_freq is not None and aggr_freq >= 0.75 and vpip >= 0.5)
+                  or self._proven_bluffer(player_id)):
                 kind = MANIAC
             elif hands >= 4 and limp >= 0.35 and pfr < 0.15:
                 kind = LIMPER
@@ -1459,8 +1612,26 @@ class OpponentTracker:
         fold_pre = self.fold_prob(player_id, True, FOLD_PRIOR_BY_TYPE[kind])
         fold_post = self.fold_prob(player_id, False, FOLD_PRIOR_BY_TYPE[kind])
         lines.append(f"  Bluffability: expect a fold {fold_pre:.0%} of the time before the flop, {fold_post:.0%} after; bullies us {self.bully_level(player_id):.0%}")
+        sd_bluff, sd_n, _ = self.showdown_bluff(player_id)
+        floors = []
+        for role in ("raiser", "caller"):
+            floor, n_seen = self.showdown_floor(player_id, role)
+            if floor is not None:
+                floors.append(f"{role}s showed down as weak as score {floor:.0f} (from {n_seen})")
+        if sd_n or floors:
+            lines.append(f"  Showdowns: {sd_bluff:.0%} of their turn/river bets showed nothing (from {sd_n})"
+                         + ("; " + ", ".join(floors) if floors else ""))
         lines.append(f"  Our plan: {PLAN_BY_TYPE[kind]}")
         return "\n".join(lines)
+
+    SD_BLUFFER_MIN_SHOWDOWNS = 4   # showdowns as a late-street bettor before we believe it
+    SD_BLUFFER_MIN_RATE = 0.50     # and at least this share of them showed nothing
+
+    def _proven_bluffer(self, player_id: int | None) -> bool:
+        if not self.USE_SHOWDOWN_INFO:
+            return False
+        _, bettor, raw = self.showdown_bluff(player_id)
+        return raw is not None and bettor >= self.SD_BLUFFER_MIN_SHOWDOWNS and raw >= self.SD_BLUFFER_MIN_RATE
 
     def is_station(self, player_id: int | None) -> bool:
         """Plays lots of hands and rarely raises: never bluff them, value bet them thinly."""
@@ -1732,6 +1903,13 @@ class PokerBot:
     # Lightweight local-best-response (LBR) bet selection. This compares a few
     # practical sizes using each opponent's observed fold tendency, without
     # running an expensive full game-tree solve at decision time.
+    USE_HAND_RECORDS = True   # learn opponents exactly from the engine's finished-hand records
+    USE_SHOWDOWN_INFO = True  # use the hole cards shown at showdown (needs USE_HAND_RECORDS)
+    SD_FLOOR_BLEND_MAX = 0.5  # most weight the shown hands may take against the stat-based preflop range
+    SD_FLOOR_PRIOR_N = 6      # shown hands needed for half of that weight
+    SD_SELECTION_BIAS = 1.0   # only strong hands tend to get shown, so lower the observed floor by this
+    SD_BLUFF_WEIGHT = 6.0     # Chen points of range shift per unit of bluff rate above the prior
+    SD_MAX_RANGE_SHIFT = 2.5  # largest change showdowns may make to a postflop betting range
     USE_LBR_BET_SELECTION = True
     LBR_BET_FRACTIONS = (0.33, 0.50, 0.75)
     LBR_SIZE_FOLD_SLOPE = 0.085
@@ -1782,6 +1960,7 @@ class PokerBot:
         self._pot_at_bet = 0
         self._street_at_bet = 0
 
+        self._seen_records: dict = {}
         self._hand_seen: dict[int, int] = {}   # Opponent id -> their stack when we last saw them this hand
         self._reported: set[int] = set()
 
@@ -1827,19 +2006,42 @@ class PokerBot:
 
     # ------------------------------------------------------------ hand tracking
 
+    def _ingest_records(self, state: GameState) -> bool:
+        """Feed any newly delivered finished hands to the tracker. True if one was counted."""
+        counted = False
+        for record in getattr(state, "previous_hands", None) or []:
+            try:
+                ids = tuple(p.id for p in record.players)
+                key = (record.number, ids, len(record.actions), len(record.board))
+                if key in self._seen_records:
+                    continue
+                self._seen_records[key] = None
+                if len(self._seen_records) > 512:
+                    self._seen_records.pop(next(iter(self._seen_records)))
+                if self.tracker.ingest_record(record):
+                    counted = True
+            except Exception:
+                continue
+        return counted
+
     def _track(self, state: GameState) -> None:
         me = state.my_player
         hole = frozenset(me.hole_cards)
         total_now = me.chips_in_stack + me.chips_bet
 
+        exact = self._ingest_records(state) if self.USE_HAND_RECORDS else False
         new_hand = self._hole_cards is not None and (
             hole != self._hole_cards
             or len(state.community_cards) < self._board_size
             or state.chips_in_pot < self._pot
+            or exact  # a finished hand was just delivered, so the previous hand is over
         )
         if new_hand:
             self._finish_audit_hand(total_now + max(0, int(getattr(state, "ante", 0) or 0)))
-            self.tracker.end_hand()
+            if exact:
+                self.tracker.discard_hand()  # the exact record already counted it
+            else:
+                self.tracker.end_hand()
 
         if new_hand or (self._hole_cards is None and self._pending_targets):
             self._resolve_targets_after_hand(total_now)
@@ -2205,7 +2407,7 @@ class PokerBot:
             (p.chips_in_stack + p.chips_bet for p in opponents),
             default=hero_total,
         )
-        effective_stack_bb = min(hero_total, largest_live_stack) / max(1, bb)
+        effective_stack_bb = min(hero_total, largest_live_stack) / max(1, bb) * self._ante_scale(state)
         if effective_stack_bb <= self.PUSH_FOLD_BB:
             return self._push_fold(state, chen, opponents, to_call, bb)
 
@@ -2342,7 +2544,7 @@ class PokerBot:
             (p.chips_in_stack + p.chips_bet for p in opponents),
             default=hero_total,
         )
-        effective_stack_bb = min(hero_total, largest_live_stack) / max(1, bb)
+        effective_stack_bb = min(hero_total, largest_live_stack) / max(1, bb) * self._ante_scale(state)
         effective_stack_bb = max(0.5, effective_stack_bb)
 
         blind_profile = self._active_blind_profile(state)
@@ -2843,6 +3045,15 @@ class PokerBot:
                 return (first * first_n + extra * extra_n) / (first_n + extra_n)
         return first
 
+    def _ante_scale(self, state: GameState) -> float:
+        """Shrink effective stack (in BB) by the extra per-orbit cost of antes, like M does."""
+        bb = max(1, self._big_blind(state))
+        small = getattr(state, "small_blind", 0) or bb // 2
+        ante = max(0, int(getattr(state, "ante", 0) or 0))
+        n = len(getattr(state, "players", []) or [])
+        cost_bb = (small + bb + ante * n) / bb
+        return max(0.35, min(1.0, 1.5 / max(1.5, cost_bb)))
+
     def _benchmark_m(self, state: GameState, player: Player) -> float:
         """Reconstruct the uploaded opponent's M value from its source code."""
         bb = self._big_blind(state)
@@ -2972,6 +3183,11 @@ class PokerBot:
             + self.RANGE_TIGHT_WEIGHT * (t.PRIOR_PFR - t.pfr(player_id))
         )
         value += RANGE_SHIFT_BY_TYPE[t.classify(player_id)]
+        if self.USE_SHOWDOWN_INFO and self.USE_HAND_RECORDS:
+            # Someone who has shown down air after betting is weaker than their bet size says, and vice versa
+            rate, _, _ = t.showdown_bluff(player_id)
+            shift = self.SD_BLUFF_WEIGHT * (rate - t.SD_BLUFF_PRIOR)
+            value -= max(-self.SD_MAX_RANGE_SHIFT, min(self.SD_MAX_RANGE_SHIFT, shift))
         return max(0.0, min(self.RANGE_MAX, value))
 
     def _preflop_min(self, player: Player) -> float:
@@ -2988,7 +3204,13 @@ class PokerBot:
             share = max(0.05, min(0.60, t.pfr(player.id) * self.PF_RAISER_SCALE))
         else:
             share = max(0.15, min(0.90, t.vpip(player.id) * self.PF_CALLER_SCALE))
-        return max(0.0, strength_for_top_share(share)) * self.PF_RANGE_WEIGHT
+        floor = max(0.0, strength_for_top_share(share))
+        if self.USE_SHOWDOWN_INFO and self.USE_HAND_RECORDS:
+            seen, n_seen = t.showdown_floor(player.id, "raiser" if role == "raiser" else "caller")
+            if seen is not None:
+                blend = min(self.SD_FLOOR_BLEND_MAX, n_seen / (n_seen + self.SD_FLOOR_PRIOR_N))
+                floor = (1.0 - blend) * floor + blend * max(0.0, seen - self.SD_SELECTION_BIAS)
+        return floor * self.PF_RANGE_WEIGHT
 
     def _opponent_ranges(self, opponents: list[Player], to_call: int, size_ratio: float) -> list[float]:
         """Action-conditioned ranges, retaining information from earlier streets."""
