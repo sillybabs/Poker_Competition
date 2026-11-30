@@ -1939,9 +1939,9 @@ class PokerBot:
     # Post flop play
     # How many knocked-out opponents to print a report for per run (env CLAUDE_REPORTS: 0 = none, -1 = no limit)
     REPORT_LIMIT = [40]
-    TIME_BUDGET = 0.34             # Seconds of equity sampling allowed per decision
-    EQUITY_SAMPLES = 300           # Monte Carlo deals per decision
-    EXTRA_SAMPLES = 900            # Added when the first estimate lands close to a decision threshold
+    TIME_BUDGET = 0.5              # Seconds of equity sampling allowed per decision (engine hard limit is 1 s)
+    EQUITY_SAMPLES = 1500          # Monte Carlo deals per decision (~+-1.3% noise; was 300 = ~+-2.9%)
+    EXTRA_SAMPLES = 3000           # Added when the first estimate lands close to a decision threshold
     EQUITY_UNCERTAIN_BAND = 0.06
     COMMIT_THRESHOLD = 0.828        # Once we've put in more than this share of our chips, we stop folding lightly
     COMMITTED_SHOVE_EQUITY = 0.584  # ...and shove only if we have at least this much equity
