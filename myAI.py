@@ -622,6 +622,182 @@ def _build_hand_scores() -> dict[str, float]:
 _HAND_SCORES = _build_hand_scores()
 
 
+# Heads-up equity against pocket pairs and against the benchmark premium
+# range, respectively. Average 3,072 simulated boards per hand-class matchup,
+# weighted by legal opponent combinations after blocking hero's hole cards.
+_PUSH_POLICY_EQUITY = {
+    "22": (0.1881, 0.3694),
+    "32s": (0.1834, 0.2871),
+    "32o": (0.1444, 0.2497),
+    "42s": (0.2024, 0.2845),
+    "42o": (0.1622, 0.2521),
+    "52s": (0.2190, 0.2943),
+    "52o": (0.1795, 0.2550),
+    "62s": (0.2202, 0.2818),
+    "62o": (0.1799, 0.2417),
+    "72s": (0.2209, 0.2688),
+    "72o": (0.1834, 0.2314),
+    "82s": (0.2384, 0.2696),
+    "82o": (0.1978, 0.2353),
+    "92s": (0.2479, 0.2759),
+    "92o": (0.2099, 0.2365),
+    "T2s": (0.2682, 0.2776),
+    "T2o": (0.2290, 0.2390),
+    "J2s": (0.2800, 0.2846),
+    "J2o": (0.2406, 0.2540),
+    "Q2s": (0.2922, 0.2906),
+    "Q2o": (0.2519, 0.2521),
+    "K2s": (0.3013, 0.3130),
+    "K2o": (0.2615, 0.2736),
+    "A2s": (0.3255, 0.3564),
+    "A2o": (0.2872, 0.3186),
+    "33": (0.2437, 0.3698),
+    "43s": (0.2281, 0.3070),
+    "43o": (0.1890, 0.2659),
+    "53s": (0.2448, 0.3048),
+    "53o": (0.2044, 0.2671),
+    "63s": (0.2437, 0.2932),
+    "63o": (0.2032, 0.2577),
+    "73s": (0.2433, 0.2764),
+    "73o": (0.2084, 0.2457),
+    "83s": (0.2497, 0.2725),
+    "83o": (0.2100, 0.2309),
+    "93s": (0.2652, 0.2808),
+    "93o": (0.2304, 0.2456),
+    "T3s": (0.2834, 0.2844),
+    "T3o": (0.2441, 0.2434),
+    "J3s": (0.2906, 0.2926),
+    "J3o": (0.2524, 0.2543),
+    "Q3s": (0.3060, 0.2940),
+    "Q3o": (0.2683, 0.2543),
+    "K3s": (0.3129, 0.3149),
+    "K3o": (0.2771, 0.2788),
+    "A3s": (0.3354, 0.3570),
+    "A3o": (0.3032, 0.3187),
+    "44": (0.2955, 0.3759),
+    "54s": (0.2675, 0.3162),
+    "54o": (0.2341, 0.2869),
+    "64s": (0.2673, 0.3072),
+    "64o": (0.2310, 0.2734),
+    "74s": (0.2734, 0.2947),
+    "74o": (0.2330, 0.2574),
+    "84s": (0.2761, 0.2845),
+    "84o": (0.2380, 0.2475),
+    "94s": (0.2783, 0.2772),
+    "94o": (0.2419, 0.2475),
+    "T4s": (0.2957, 0.2879),
+    "T4o": (0.2596, 0.2449),
+    "J4s": (0.3035, 0.2964),
+    "J4o": (0.2706, 0.2572),
+    "Q4s": (0.3195, 0.2980),
+    "Q4o": (0.2853, 0.2587),
+    "K4s": (0.3294, 0.3182),
+    "K4o": (0.2959, 0.2816),
+    "A4s": (0.3515, 0.3626),
+    "A4o": (0.3165, 0.3247),
+    "55": (0.3503, 0.3821),
+    "65s": (0.2927, 0.3169),
+    "65o": (0.2553, 0.2864),
+    "75s": (0.3012, 0.3082),
+    "75o": (0.2639, 0.2695),
+    "85s": (0.2979, 0.3005),
+    "85o": (0.2617, 0.2606),
+    "95s": (0.3018, 0.2949),
+    "95o": (0.2673, 0.2568),
+    "T5s": (0.3071, 0.2879),
+    "T5o": (0.2744, 0.2505),
+    "J5s": (0.3187, 0.2966),
+    "J5o": (0.2866, 0.2596),
+    "Q5s": (0.3289, 0.2962),
+    "Q5o": (0.2967, 0.2601),
+    "K5s": (0.3465, 0.3255),
+    "K5o": (0.3107, 0.2837),
+    "A5s": (0.3685, 0.3672),
+    "A5o": (0.3336, 0.3292),
+    "66": (0.3990, 0.3816),
+    "76s": (0.3196, 0.3132),
+    "76o": (0.2839, 0.2826),
+    "86s": (0.3211, 0.3122),
+    "86o": (0.2915, 0.2749),
+    "96s": (0.3252, 0.3057),
+    "96o": (0.2894, 0.2688),
+    "T6s": (0.3269, 0.2966),
+    "T6o": (0.2962, 0.2613),
+    "J6s": (0.3298, 0.2955),
+    "J6o": (0.2965, 0.2572),
+    "Q6s": (0.3469, 0.3019),
+    "Q6o": (0.3099, 0.2608),
+    "K6s": (0.3561, 0.3203),
+    "K6o": (0.3232, 0.2849),
+    "A6s": (0.3662, 0.3515),
+    "A6o": (0.3338, 0.3165),
+    "77": (0.4489, 0.3837),
+    "87s": (0.3365, 0.3095),
+    "87o": (0.3116, 0.2820),
+    "97s": (0.3491, 0.3158),
+    "97o": (0.3124, 0.2773),
+    "T7s": (0.3511, 0.3077),
+    "T7o": (0.3137, 0.2699),
+    "J7s": (0.3482, 0.3060),
+    "J7o": (0.3177, 0.2639),
+    "Q7s": (0.3544, 0.2981),
+    "Q7o": (0.3172, 0.2633),
+    "K7s": (0.3640, 0.3243),
+    "K7o": (0.3368, 0.2882),
+    "A7s": (0.3855, 0.3539),
+    "A7o": (0.3488, 0.3176),
+    "88": (0.5046, 0.4005),
+    "98s": (0.3673, 0.3188),
+    "98o": (0.3325, 0.2901),
+    "T8s": (0.3680, 0.3140),
+    "T8o": (0.3372, 0.2768),
+    "J8s": (0.3736, 0.3145),
+    "J8o": (0.3415, 0.2760),
+    "Q8s": (0.3758, 0.3053),
+    "Q8o": (0.3446, 0.2679),
+    "K8s": (0.3755, 0.3214),
+    "K8o": (0.3495, 0.2870),
+    "A8s": (0.3931, 0.3605),
+    "A8o": (0.3599, 0.3160),
+    "99": (0.5520, 0.4396),
+    "T9s": (0.3974, 0.3349),
+    "T9o": (0.3660, 0.3006),
+    "J9s": (0.3934, 0.3346),
+    "J9o": (0.3628, 0.2975),
+    "Q9s": (0.3948, 0.3205),
+    "Q9o": (0.3602, 0.2833),
+    "K9s": (0.4003, 0.3341),
+    "K9o": (0.3708, 0.3027),
+    "A9s": (0.4008, 0.3639),
+    "A9o": (0.3683, 0.3265),
+    "TT": (0.6033, 0.4929),
+    "JTs": (0.4186, 0.3454),
+    "JTo": (0.3859, 0.3065),
+    "QTs": (0.4196, 0.3361),
+    "QTo": (0.3905, 0.3016),
+    "KTs": (0.4202, 0.3595),
+    "KTo": (0.3891, 0.3250),
+    "ATs": (0.4266, 0.3959),
+    "ATo": (0.3942, 0.3564),
+    "JJ": (0.6510, 0.5520),
+    "QJs": (0.4339, 0.3548),
+    "QJo": (0.4015, 0.3208),
+    "KJs": (0.4331, 0.3868),
+    "KJo": (0.4015, 0.3505),
+    "AJs": (0.4352, 0.4169),
+    "AJo": (0.4056, 0.3883),
+    "QQ": (0.7012, 0.6246),
+    "KQs": (0.4450, 0.4008),
+    "KQo": (0.4051, 0.3636),
+    "AQs": (0.4429, 0.4702),
+    "AQo": (0.4167, 0.4394),
+    "KK": (0.7534, 0.7190),
+    "AKs": (0.4590, 0.5561),
+    "AKo": (0.4237, 0.5304),
+    "AA": (0.8092, 0.8366),
+}
+
+
 def hand_score(hole_cards: Iterable[Card]) -> float:
     """How strong a starting hand is, on the Chen-sized scale but ranked by real win rate (AA = 20 ... 32o about -1)."""
     first, second = hole_cards
@@ -1005,7 +1181,18 @@ class OpponentTracker:
     BULLY_FLOOR = 0.35         # Fold rate at or below this is normal
     BULLY_CEILING = 0.75       # Fold rate at or above this means we're fully bullied
 
+    @staticmethod
+    def _price_key(pid, street, reopened, cost, final_pot):
+        odds = cost / max(1, final_pot)
+        return pid, street, reopened, sum(odds >= edge for edge in (0.20, 0.30, 0.40))
+
+    def continue_rate(self, pid, street, reopened, cost, final_pot, prior):
+        key = self._price_key(pid, street, reopened, cost, final_pot)
+        seen, continued = self._price_counts.get(key, (0, 0))
+        return (8 * prior + continued) / (8 + seen)
+
     def __init__(self):
+        self._price_counts = {}
         self._fraction_totals: dict[int, float] = {}
         self._hands: dict[int, int] = {}
         # id -> [chips at the start of this hand, lowest stack seen this hand]
@@ -1233,18 +1420,33 @@ class OpponentTracker:
             pot += posted + min(ante, start[pl.id])
         blinds = {pl.id: pl.blind for pl in players if pl.id is not None}
 
+        remaining = {pid: max(0, chips - ante - bets[pid]) for pid, chips in start.items()}
+        live = set(start)
+        aggressors = set()
         street = 0
         table_max = max(bets.values(), default=0)
         for act in getattr(record, "actions", []) or []:
             if act.id not in notes:
                 continue
             if act.street != street:
+                aggressors.clear()
                 street = act.street
                 bets = {pid: 0 for pid in bets}
                 table_max = 0
             n = notes[act.id]
             board_size = 0 if street == 0 else street + 2
             kind = act.kind.value if hasattr(act.kind, "value") else str(act.kind)
+            cost = min(remaining[act.id], table_max - bets[act.id])
+            if len(live) == 2 and aggressors and cost > 0 and kind in ("call", "raise", "fold"):
+                excess = max(0, table_max - bets[act.id] - cost)
+                key = self._price_key(act.id, street, act.id in aggressors, cost, pot + cost - excess)
+                counts = self._price_counts.setdefault(key, [0, 0])
+                counts[0] += 1
+                counts[1] += kind != "fold"
+            if kind == "fold":
+                live.discard(act.id)
+            elif kind == "raise":
+                aggressors.add(act.id)
             put = 0
             if kind in ("call", "raise"):
                 put = max(0, act.chips_bet - bets.get(act.id, 0))
@@ -1272,6 +1474,7 @@ class OpponentTracker:
                     if pot_after > act.chips_bet:
                         n.bet_fracs[board_size] = act.chips_bet / (pot_after - act.chips_bet)
             if put:
+                remaining[act.id] -= put
                 bets[act.id] = act.chips_bet
                 pot += put
                 table_max = max(table_max, act.chips_bet)
@@ -1939,9 +2142,9 @@ class PokerBot:
     # Post flop play
     # How many knocked-out opponents to print a report for per run (env CLAUDE_REPORTS: 0 = none, -1 = no limit)
     REPORT_LIMIT = [40]
-    TIME_BUDGET = 0.5              # Seconds of equity sampling allowed per decision (engine hard limit is 1 s)
-    EQUITY_SAMPLES = 1500          # Monte Carlo deals per decision (~+-1.3% noise; was 300 = ~+-2.9%)
-    EXTRA_SAMPLES = 3000           # Added when the first estimate lands close to a decision threshold
+    TIME_BUDGET = 0.34             # Seconds of equity sampling allowed per decision
+    EQUITY_SAMPLES = 300           # Monte Carlo deals per decision
+    EXTRA_SAMPLES = 900            # Added when the first estimate lands close to a decision threshold
     EQUITY_UNCERTAIN_BAND = 0.06
     COMMIT_THRESHOLD = 0.828        # Once we've put in more than this share of our chips, we stop folding lightly
     COMMITTED_SHOVE_EQUITY = 0.584  # ...and shove only if we have at least this much equity
@@ -2026,6 +2229,7 @@ class PokerBot:
         self._large_responses: dict[tuple, list[int]] = {}
         self._raise_to = 0
         self._large_targets: dict = {}
+        self._priced_raise = None
 
         self._seen_records: dict = {}
         self._hand_seen: dict[int, int] = {}   # Opponent id -> their stack when we last saw them this hand
@@ -2103,6 +2307,28 @@ class PokerBot:
             or state.chips_in_pot < self._pot
             or exact  # a finished hand was just delivered, so the previous hand is over
         )
+        if self._priced_raise is not None and not exact:
+            key, target_id, fold_total, win_total, lose_total = self._priced_raise
+            continued = None
+            if new_hand:
+                # Accept only an unambiguous payout after a closing bet. Ties,
+                # table moves with skipped hands, and chip cuts may be ambiguous.
+                end = total_now + max(0, int(getattr(state, "ante", 0) or 0))
+                if end == fold_total:
+                    continued = False
+                elif end in (win_total, lose_total):
+                    continued = True
+            else:
+                target = next((p for p in state.players if p.id == target_id), None)
+                if target is not None and not target.has_folded:
+                    continued = len(state.community_cards) > self._board_size or target.chips_bet >= self._raise_to
+                    if not continued:
+                        continued = None
+            if continued is not None:
+                counts = self.tracker._price_counts.setdefault(key, [0, 0])
+                counts[0] += 1
+                counts[1] += continued
+        self._priced_raise = None
         if new_hand:
             self._finish_audit_hand(total_now + max(0, int(getattr(state, "ante", 0) or 0)))
             if exact:
@@ -2408,6 +2634,20 @@ class PokerBot:
         targets = [p for p in self._opponents(state) if p.id is not None and p.chips_in_stack > 0]
         self._pending_targets = [p.id for p in targets]
         self._raise_to = me.chips_bet + self._to_call(state) + self._last_raise_amount
+        if len(targets) == 1 and len(self._opponents(state)) == 1:
+            target = targets[0]
+            price = max(0, min(target.chips_in_stack, self._raise_to - target.chips_bet))
+            payment = min(me.chips_in_stack, target.chips_bet + price - me.chips_bet)
+            street = len(state.community_cards)
+            reopened = street == 0 and target.chips_bet > self._bb
+            if price > 0 and ((street == 5 and self._to_call(state) == 0) or
+                              (reopened and (payment == me.chips_in_stack or price == target.chips_in_stack))):
+                pot = _pot_total(state)
+                key = self.tracker._price_key(target.id, 3 if street == 5 else 0,
+                                              reopened, price, pot + payment + price)
+                fold_total = me.chips_in_stack + pot
+                self._priced_raise = (key, target.id, fold_total, fold_total + price,
+                                      me.chips_in_stack - payment)
         self._large_targets = {
             p.id: (p.id, p.blind) for p in targets if state.community_cards
             and min(self._raise_to - p.chips_bet, p.chips_in_stack)
@@ -2479,7 +2719,7 @@ class PokerBot:
         )
         facing_all_in = (
             to_call > 0
-            and highest_opponent.chips_in_stack <= 0
+            and (highest_opponent.chips_in_stack <= 0 or to_call == stack)
             and highest_opponent.chips_bet > me.chips_bet
             and not another_player_can_respond
         )
@@ -2489,6 +2729,21 @@ class PokerBot:
             margin = 0.0  # No multi-place ICM premium in a winner-takes-all chip-EV proxy
             equity = self._equity(me.hole_cards, [], len(opponents), ranges,
                                   [required + margin], range_modes, pot_layers)
+            if len(opponents) == 1 and highest_opponent.chips_in_stack == 0:
+                # Both push/fold policies look tight when deep. Their shoves
+                # diverge sharply at short stacks. Blend only the probability
+                # assigned to those policies, leaving room for other styles.
+                villain = highest_opponent
+                models = self._reads.weights.get(villain.id)
+                if models is not None and self.tracker.hands_seen(villain.id) >= 4:
+                    a, b = me.hole_cards
+                    key = _code_hand_label(_CARD_CODE[a], _CARD_CODE[b])
+                    if a.rank != b.rank and a.suit != b.suit:
+                        key += "o"
+                    pair_equity, premium_equity = _PUSH_POLICY_EQUITY[key]
+                    short = (villain.chips_in_stack + villain.chips_bet) < 10 * bb
+                    chart_equity = _EQUITY_VS_RANDOM[key] if short else premium_equity
+                    equity += models[4] * (chart_equity - equity) + models[5] * (pair_equity - equity)
             return Action.call() if equity >= required + margin else Action.fold()
 
         # Short stack: use effective stack in big blinds, not M. M is useful for
@@ -2668,6 +2923,26 @@ class PokerBot:
                 me.hole_cards, [], len(opponents), ranges,
                 [required], range_modes, pot_layers,
             )
+            if len(opponents) == 1:
+                villain = opponents[0]
+                extra = min(me.chips_in_stack - to_call, villain.chips_in_stack)
+                if extra <= 0:
+                    return Action.call() if equity >= required else Action.fold()
+                called_pot = to_call / required if required > 0 else _pot_total(state) + to_call
+                final_pot = called_pot + 2 * extra
+                continue_rate = self.tracker.continue_rate(
+                    villain.id, 0, True, extra, final_pot, 0.85)
+                # Flatting keeps chips behind. Discount marginal equity for future betting.
+                realization = 1 - 0.12 * min(1, extra / called_pot) * (1 - equity)
+                flat_ev = equity * realization * called_pot - to_call
+                # Conservative bound: assign the folded part of the range its maximum
+                # possible hero equity. Continuing hands can be stronger than the opener.
+                continuing_share = max(0, equity - (1 - continue_rate))
+                jam_ev = ((1 - continue_rate) * (called_pot - to_call)
+                          + continuing_share * final_pot - continue_rate * (to_call + extra))
+                if jam_ev > max(0, flat_ev):
+                    return self._all_in(state, to_call)
+                return Action.call() if flat_ev >= 0 else Action.fold()
             # The equity calculation already accounts for observed shove ranges,
             # blockers, multiway callers and side pots. Calling is profitable at
             # the exact chip-EV break-even point in a WTA tournament.
@@ -3307,7 +3582,13 @@ class PokerBot:
             loose = max(0.80 * fixed_call ** 2,
                         sticky / (1 + 0.18 * max(0, fraction - 1)))
             selective = min(0.96, max(0.02, base_call * (1.5 / (1 + fraction)) ** 0.85))
-            call = loose + (1 - loose) * selective
+            prior = loose + (1 - loose) * selective
+            call = self.tracker.continue_rate(target.id, 3, False, amount, pot + 2 * amount, prior)
+            # Scale both caller components on a downward update. On an upward
+            # update add selective calls first, preserving their showdown ordering.
+            if call < prior:
+                loose *= call / prior
+            selective = min(1.0, max(0.0, (call - loose) / max(1e-9, 1 - loose)))
             # Unconditional showdown share from the selective calling slice.
             losses = min(loss, selective)
             ties = min(tie, selective - losses)
