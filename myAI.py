@@ -1,4 +1,4 @@
-"""NOVA Trinity: Deep Guard opening, Horizon middle, original NOVA late. Standalone; public table information only."""
+"""NOVA Apex: evidence-gated exploitation portfolio. Standalone; public table information only."""
 import types as _types
 _DEEP=_types.ModuleType("stage_deep")
 _NOVA=_types.ModuleType("stage_nova")
@@ -16,6 +16,9 @@ OPENING_HANDS = 15
 LATE_BB = 400
 EARLY_LATE_BB = 80
 CONCENTRATED_TABLE_CHIPS = 57600
+
+TABLE_GATE=0.42
+LIVE_GATE=0.66
 class PokerBot:
     def __init__(self, seed=None):
         self.deep = _DEEP.PokerBot(seed)
@@ -62,6 +65,35 @@ class PokerBot:
             self._route_mode = 'nova' if self._late_switched else 'horizon'
         self._v8_counts[self._route_mode+'_hands'] += 1
         return self._route_mode
+    def _evidence(self,s):
+        # Anonymous observations only; default folders are not diagnostic of an easy field.
+        evidence=[]; live=[]
+        for p in s.players:
+            if p.id is None or p.id==s.my_player.id: continue
+            w=self.deep._reads.weights.get(p.id,self.deep._reads.PRIOR)
+            st=self.deep.tracker.stats(p.id); n=st['hands']; vp=st['vpip'] or 0.; pf=st['pfr'] or 0.; sh=st['shove'] or 0.
+            confidence=min(1.,n/8.)
+            passive=max(w[1],w[2],w[3]) if n>=4 else 0.
+            push=(w[4]+w[5]) if sh>0 and n>=5 else 0.
+            aggression=0.
+            if n>=4 and pf>=.72 and (sh>=.45 or (st['post_actions']>=3 and (st['post_aggr'] or 0.)>=.85) or (st['raise_n']>=3 and (st['raise_bb'] or 99.)<=2.6)):
+                aggression=min(.97,.55+.5*pf)
+            if n>=5 and vp>=.65 and pf<=.10 and st['faced_pre']>=3:
+                passive=max(passive,.88)
+            simple=confidence*max(passive,push,aggression)
+            default=confidence*w[0] if vp<=.10 and sh==0 else 0.
+            evidence.append((simple,default,n))
+            if not p.has_folded: live.append((simple,default,n))
+        def score(rows):
+            return sum(x[0] for x in rows)/max(1.,sum(1-x[1] for x in rows))
+        return score(evidence),score(live),sum(x[0]>.62 for x in evidence),sum(x[0]>.62 for x in live)
+    def _select(self,s,stage):
+        if stage=='deep':return stage
+        table,active,nt,nl=self._evidence(s)
+        if (nt>=2 and table>=TABLE_GATE) or (nl>=1 and active>=LIVE_GATE):
+            self._v8_counts['specialist_overrides']+=1
+            return 'deep'
+        return stage
     def _deep_observe(self,s):
         d=self.deep; d._bb=d._big_blind(s); _DEEP._DEADLINE[0]=_DEEP.time.perf_counter()+d.TIME_BUDGET
         d._track(s); d._decent_hand=False; d._last_raise=False; d._last_raise_amount=0
@@ -90,7 +122,7 @@ class PokerBot:
         if self.hero_id!=s.my_player.id:
             if self.hero_id is not None: self.__init__(self.rng.getrandbits(64))
             self.hero_id=s.my_player.id
-        mode=self._route(s); self._v8_counts[mode+'_decisions']+=1
+        mode=self._select(s,self._route(s)); self._v8_counts[mode+'_decisions']+=1
         # Every expert observes once per decision and records the real action.
         # Only the selected expert performs its expensive decision search.
         if mode=='deep':
